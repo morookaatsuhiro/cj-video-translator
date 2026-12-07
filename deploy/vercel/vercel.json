@@ -1,0 +1,5 @@
+{
+  "framework": null,
+  "functions": { "api/entry.mjs": { "maxDuration": 120 } },
+  "rewrites": [{ "source": "/", "destination": "/api/entry" }]
+}

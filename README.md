@@ -4,6 +4,8 @@
 
 代码路径图、模型权重、执行流程和本机验收结果见 [项目架构与 AutoDL 部署复核](docs/project_architecture.md)。
 
+电脑关机后也能使用的私人云端版本，见 [Vercel 部署与使用说明](deploy/vercel/README.md)。
+
 ## 本机使用百炼高质量配音
 
 已有百炼凭据的机器运行 `./scripts/start_local_api.sh`，然后打开 `http://127.0.0.1:6006/`。新环境按 [.env.example](.env.example) 设置 `OPENAI_COMPAT_API_KEY` 和对应地域的兼容接口地址。北京地域已通过实际调用验证。云端模型按账户实际用量计费。

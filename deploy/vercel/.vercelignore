@@ -1,0 +1,7 @@
+.vercel
+.env*
+node_modules
+worker.py
+README.md
+*.sh
+__pycache__
