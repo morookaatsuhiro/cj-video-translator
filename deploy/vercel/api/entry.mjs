@@ -35,6 +35,7 @@ async function openWorker(key) {
   if (!await ready(url)) {
     const env = {
       CJVMT_WORKER_HOST: url.hostname, CJVMT_SIGNING_KEY: key,
+      CJVMT_PORTAL_HOST: process.env.VERCEL_PROJECT_PRODUCTION_URL,
       OPENAI_COMPAT_API_KEY: process.env.OPENAI_COMPAT_API_KEY,
       OPENAI_COMPAT_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
       OPENAI_COMPAT_MODEL: "qwen3.5-omni-plus", OPENAI_COMPAT_FAST_MODEL: "qwen-mt-plus",

@@ -14,6 +14,7 @@ from cjvmt.config import Settings
 from cjvmt.demo import create_app
 
 HOST = os.environ["CJVMT_WORKER_HOST"]
+LOGIN_URL = f"https://{os.environ['CJVMT_PORTAL_HOST']}/"
 SIGNING_KEY = os.environ["CJVMT_SIGNING_KEY"].encode()
 COOKIE = "__Host-cjvmt_session"
 LIFETIME = 12 * 60 * 60
@@ -80,7 +81,10 @@ async def app(scope, receive, send):
     elif not valid(connection.cookies.get(COOKIE, ""), "session", LIFETIME):
         if kind == "websocket":
             return await send({"type": "websocket.close", "code": 1008})
-        response = PlainTextResponse("请从私人入口登录。", 401)
+        if path == "/" and method in {"GET", "HEAD"}:
+            response = RedirectResponse(LOGIN_URL, 303)
+        else:
+            response = PlainTextResponse("请从私人入口登录。", 401)
     elif (kind == "websocket" or method not in {"GET", "HEAD", "OPTIONS"}) and origin and origin != f"https://{HOST}":
         if kind == "websocket":
             return await send({"type": "websocket.close", "code": 1008})

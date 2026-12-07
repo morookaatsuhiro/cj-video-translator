@@ -24,6 +24,6 @@ sha256sum -c <<'HASH'
 0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79  face_recognition_sface_2021dec.onnx
 HASH
 cd /vercel/studio
-CJVMT_WORKER_HOST=localhost CJVMT_SIGNING_KEY=install-check PYTHONPATH=src /vercel/venv/bin/python -c "import worker, cv2, mediapipe, pyworld"
+CJVMT_WORKER_HOST=localhost CJVMT_PORTAL_HOST=localhost CJVMT_SIGNING_KEY=install-check PYTHONPATH=src /vercel/venv/bin/python -c "import worker, cv2, mediapipe, pyworld"
 uv cache clean
 sudo apt-get clean
