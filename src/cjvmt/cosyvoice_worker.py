@@ -28,7 +28,7 @@ def _run_job(model, request: Path, set_all_random_seed, torch, torchaudio, trans
                     line["instruction"] + "<|endofprompt|>",
                     line["reference"],
                     stream=False,
-                    speed=min(2.0, speed * (1.0 + 0.08 * attempt)),
+                    speed=speed,
                     text_frontend=False,
                 )
             ]

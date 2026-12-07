@@ -5,7 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from time import perf_counter
 
-from cjvmt.asr import LANGUAGE_UNCERTAIN, detect_direction, make_asr, revise_lines
+from cjvmt.asr import make_asr, revise_lines, transcribe_recording
 from cjvmt.backends import Backend, make_backend
 from cjvmt.checks import inspect_text
 from cjvmt.clip import make_clip, read_wav
@@ -85,7 +85,7 @@ def run_pipeline(
         prompt_mode=mode,
         conditions=conditions,
         asr={
-            "model": asr.model_id,
+            "model": getattr(asr, "file_model", None) or asr.model_id,
             "revision": asr.revision,
             "device": getattr(asr, "device", None),
             "compute_type": getattr(asr, "compute_type", None),
@@ -108,22 +108,16 @@ def run_pipeline(
         info = prepare(source, run / "media", settings, max_seconds=max_seconds)
         manifest["media"] = info
         if controlled_sentence is None:
-            if direction == "auto":
-                progress("正在识别源语言", None, None)
-                detection = detect_direction(asr, run / "media/audio.wav", settings)
-                if not detection:
-                    raise ValueError(LANGUAGE_UNCERTAIN)
+            progress("正在识别语音和切分字幕", None, None)
+            started = perf_counter()
+            groups, detection = transcribe_recording(
+                asr, run / "media/audio.wav", direction, settings, info["duration_ms"], hotwords
+            )
+            if detection:
                 direction = detection["direction"]
                 manifest.update(direction=direction, language_detection=detection)
                 if on_direction:
                     on_direction(detection)
-            progress("正在识别语音和切分字幕", None, None)
-            started = perf_counter()
-            groups = asr.transcribe(
-                run / "media/audio.wav",
-                settings.values["asr"]["lang"][direction],
-                duration_ms=info["duration_ms"],
-            )
             manifest["asr"]["elapsed_ms"] = round((perf_counter() - started) * 1000, 3)
             write_jsonl(run / "asr.jsonl", groups)
             lines = split_sentences(groups, direction, settings, info["duration_ms"])[:limit]
@@ -244,7 +238,7 @@ def run_pipeline(
                     "utterance": {
                         "t_start_abs_ms": line["t_start_abs_ms"],
                         "t_end_abs_ms": line["t_end_abs_ms"],
-                        "speaker_id": "unknown",
+                        "speaker_id": line.get("speaker_id", "unknown"),
                     },
                     "clip": clip,
                     "text": {
@@ -265,7 +259,12 @@ def run_pipeline(
                     **({"asr_recheck": line["asr_recheck"]} if "asr_recheck" in line else {}),
                 }
             )
-            if len(rows) >= 2 and mode != "compare" and controlled_sentence is None:
+            if (
+                len(rows) >= 2
+                and mode != "compare"
+                and controlled_sentence is None
+                and rows[-2]["utterance"]["speaker_id"] == rows[-1]["utterance"]["speaker_id"]
+            ):
                 prev, curr = rows[-2:]
                 for cond in conditions:
                     if cond.endswith("_shuf"):

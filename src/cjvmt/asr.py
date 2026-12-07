@@ -10,6 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from cjvmt.config import Settings
+from cjvmt.filetrans import transcribe_file, transcript_groups
 
 LANGUAGE_DIRECTIONS = {"ja": "ja2zh", "zh": "zh2ja"}
 LANGUAGE_UNCERTAIN = "未能确认中文或日语。请使用包含清晰人声的片段，或在高级设置中指定语向。"
@@ -145,7 +146,7 @@ class WhisperASR:
             model_path = Path(snapshot_download(self.model_id, revision=self.revision, local_files_only=True))
             self.revision = model_path.name
         device = os.getenv("CJVMT_ASR_DEVICE", self.options["device"])
-        compute = "int8" if device == "cpu" else self.options["compute_type"]
+        compute = os.getenv("CJVMT_ASR_COMPUTE_TYPE") or ("int8" if device == "cpu" else self.options["compute_type"])
         self.device = device
         self.compute_type = compute
         self.warmed = False
@@ -327,6 +328,301 @@ class WhisperASR:
         return rows
 
 
+def _normalize_api_language(raw: str | None, text: str = "") -> str:
+    code = (raw or "").strip().lower().replace("_", "-")
+    if code in {"ja", "jp", "jpn", "japanese"} or code.startswith("ja-"):
+        return "ja"
+    if code in {"zh", "zho", "cmn", "yue", "wuu", "nan", "hak", "chinese"} or code.startswith("zh-"):
+        return "zh"
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return "zh"
+    return code
+
+
+def _pcm_to_wav_bytes(samples: np.ndarray, rate: int = 16000) -> bytes:
+    import io
+    import wave
+
+    if samples.dtype != np.int16:
+        pcm = np.clip(np.round(samples * 32767.0), -32768, 32767).astype("<i2")
+    else:
+        pcm = samples.astype("<i2", copy=False)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        wav.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def _approximate_words(text: str, start_ms: int, end_ms: int) -> list[dict]:
+    """Split a transcript into punctuation-aware tokens with proportional timestamps for split_sentences()."""
+    clean = text.strip()
+    if not clean or end_ms <= start_ms:
+        return []
+    tokens = re.findall(r"[A-Za-z0-9]+(?:['.-][A-Za-z0-9]+)*|[^\s]", clean)
+    if not tokens:
+        return [{"start_ms": start_ms, "end_ms": end_ms, "text": clean, "probability": 1.0}]
+    weights = [max(1, len(tok)) for tok in tokens]
+    total = sum(weights)
+    span = end_ms - start_ms
+    words = []
+    acc = 0
+    for tok, weight in zip(tokens, weights, strict=True):
+        w_start = start_ms + round(span * acc / total)
+        acc += weight
+        w_end = max(w_start + 1, start_ms + round(span * acc / total))
+        words.append({"start_ms": w_start, "end_ms": min(end_ms, w_end), "text": tok, "probability": 1.0})
+    return words
+
+
+def _merge_vad_spans(
+    spans: list[tuple[int, int]], *, max_gap_ms: int = 400, max_span_ms: int = 12000
+) -> list[tuple[int, int]]:
+    if not spans:
+        return []
+    merged: list[list[int]] = [[spans[0][0], spans[0][1]]]
+    for start, end in spans[1:]:
+        prev = merged[-1]
+        if start - prev[1] <= max_gap_ms and end - prev[0] <= max_span_ms:
+            prev[1] = max(prev[1], end)
+        else:
+            merged.append([start, end])
+    return [(s, e) for s, e in merged if e > s]
+
+
+class CloudQwenASR:
+    """Cloud ASR powered by Aliyun DashScope qwen3-asr-flash + lightweight CPU Silero VAD (0 GPU VRAM)."""
+
+    def __init__(self, settings: Settings, *, transport=None, sleep_fn=None):
+        import time
+        from threading import Lock
+
+        import httpx
+
+        api_cfg = settings.values.get("models", {}).get("api", {})
+        base_url_env = api_cfg.get("base_url_env", "OPENAI_COMPAT_BASE_URL")
+        api_key_env = api_cfg.get("api_key_env", "OPENAI_COMPAT_API_KEY")
+        self.options = settings.values["asr"]
+        self.base_url = (
+            (os.getenv(base_url_env) or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
+        )
+        self._api_key = (os.getenv(api_key_env) or "").strip()
+        if not self._api_key:
+            raise ValueError(f"云端语音识别需要设置 {api_key_env}。")
+        self.model_id = (os.getenv("CJVMT_ASR_API_MODEL") or "qwen3-asr-flash").strip()
+        self.file_model = os.getenv("CJVMT_ASR_FILE_MODEL", self.options.get("file_model", "")).strip()
+        self.revision = None
+        self.device = "cloud_api"
+        self.compute_type = "api"
+        self.timeout_sec = max(10.0, float(os.getenv("CJVMT_ASR_API_TIMEOUT") or "60"))
+        self.max_workers = max(1, min(8, int(os.getenv("CJVMT_ASR_API_MAX_WORKERS") or "4")))
+        self.max_retries = 3
+        self._transport = transport
+        self._sleep = sleep_fn or time.sleep
+        self._lock = Lock()
+        self._client: httpx.Client | None = None
+
+    def _endpoint(self) -> str:
+        return self.base_url if self.base_url.endswith("/chat/completions") else f"{self.base_url}/chat/completions"
+
+    def _get_client(self):
+        import httpx
+
+        with self._lock:
+            if self._client is None or self._client.is_closed:
+                kwargs = {
+                    "timeout": httpx.Timeout(connect=10.0, read=self.timeout_sec, write=30.0, pool=10.0),
+                    "limits": httpx.Limits(max_connections=max(8, self.max_workers * 2)),
+                }
+                if self._transport is not None:
+                    kwargs["transport"] = self._transport
+                self._client = httpx.Client(**kwargs)
+            return self._client
+
+    def close(self) -> None:
+        with self._lock:
+            client = self._client
+            self._client = None
+        if client is not None and not client.is_closed:
+            client.close()
+
+    def warm(self, language: str) -> None:
+        del language
+        try:
+            from faster_whisper.vad import get_vad_model
+
+            get_vad_model()
+        except Exception:
+            pass
+
+    def _sanitize(self, message: str) -> str:
+        return message.replace(self._api_key, "***") if self._api_key and self._api_key in message else message
+
+    def _call_asr(self, wav_bytes: bytes, *, language: str | None = None, corpus: str = "") -> tuple[str, str]:
+        import base64
+        import random
+
+        import httpx
+
+        b64 = base64.b64encode(wav_bytes).decode("ascii")
+        asr_options: dict[str, object] = {"enable_itn": True}
+        if language:
+            asr_options["language"] = language
+        payload = {
+            "model": self.model_id,
+            "messages": [
+                {"role": "system", "content": [{"type": "text", "text": corpus}]},
+                {
+                    "role": "user",
+                    "content": [{"type": "input_audio", "input_audio": {"data": f"data:audio/wav;base64,{b64}"}}],
+                },
+            ],
+            "asr_options": asr_options,
+            "stream": False,
+        }
+        headers = {"Authorization": f"Bearer {self._api_key}", "Content-Type": "application/json"}
+        retryable = {408, 429, 500, 502, 503, 504}
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = self._get_client().post(self._endpoint(), headers=headers, json=payload)
+                if response.status_code in retryable and attempt < self.max_retries:
+                    retry_after = response.headers.get("Retry-After")
+                    delay = (
+                        float(retry_after)
+                        if retry_after and retry_after.replace(".", "", 1).isdigit()
+                        else (min(10.0, 0.8 * (2**attempt)) + random.uniform(0, 0.3))
+                    )
+                    self._sleep(delay)
+                    continue
+                if response.status_code >= 400:
+                    raise RuntimeError(
+                        f"云端 ASR 请求失败（HTTP {response.status_code}）：{self._sanitize(response.text[:300])}"
+                    )
+                data = response.json()
+                message = (data.get("choices") or [{}])[0].get("message") or {}
+                text = (message.get("content") or "").strip()
+                raw_lang = None
+                for ann in message.get("annotations") or ():
+                    if isinstance(ann, dict) and ann.get("language"):
+                        raw_lang = ann["language"]
+                        break
+                return text, _normalize_api_language(raw_lang, text)
+            except (httpx.TimeoutException, httpx.TransportError) as error:
+                last_error = error
+                if attempt < self.max_retries:
+                    self._sleep(min(10.0, 0.8 * (2**attempt)) + random.uniform(0, 0.3))
+                    continue
+                raise RuntimeError(f"云端 ASR 网络异常：{self._sanitize(str(error))}") from error
+        raise RuntimeError(f"云端 ASR 调用失败：{self._sanitize(str(last_error))}")
+
+    def _load_pcm_16k(self, audio: Path | np.ndarray) -> np.ndarray:
+        if isinstance(audio, Path):
+            from cjvmt.clip import read_wav
+
+            samples, rate = read_wav(audio)
+            if rate == 16000:
+                return samples
+            from faster_whisper.audio import decode_audio
+
+            return np.clip(np.round(decode_audio(str(audio)) * 32767.0), -32768, 32767).astype("<i2")
+        if audio.dtype == np.int16:
+            return audio
+        return np.clip(np.round(audio * 32767.0), -32768, 32767).astype("<i2")
+
+    def detect_language(self, audio: Path | np.ndarray) -> tuple[str, float]:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        pcm = self._load_pcm_16k(audio)
+        if not len(pcm):
+            return "", 0.0
+        audio_f32 = pcm.astype(np.float32) / 32768.0
+        speech = get_speech_timestamps(audio_f32, VadOptions(threshold=0.5, min_silence_duration_ms=300))
+        if speech:
+            chunks = [pcm[s["start"] : s["end"]] for s in speech]
+            voiced = np.concatenate(chunks)[: 16000 * 8]
+        else:
+            voiced = pcm[: 16000 * 8]
+        if len(voiced) < 1600:
+            return "", 0.0
+        text, lang = self._call_asr(_pcm_to_wav_bytes(voiced, 16000), language=None)
+        if lang in LANGUAGE_DIRECTIONS:
+            return lang, 0.99
+        return (lang, 0.95) if text and lang else ("", 0.0)
+
+    def _transcribe_span(self, pcm: np.ndarray, start_ms: int, end_ms: int, language: str) -> dict | None:
+        s0 = max(0, round(start_ms * 16))
+        s1 = min(len(pcm), max(s0 + 1, round(end_ms * 16)))
+        chunk = pcm[s0:s1]
+        if len(chunk) < 1600:
+            return None
+        text, _ = self._call_asr(_pcm_to_wav_bytes(chunk, 16000), language=language)
+        if not text:
+            return None
+        return {
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "text": text,
+            "words": _approximate_words(text, start_ms, end_ms),
+            "avg_logprob": -0.1,
+            "no_speech_prob": 0.0,
+            "compression_ratio": 1.0,
+            "hallucination": False,
+        }
+
+    def transcribe(
+        self, audio: Path, language: str, *, duration_ms: int, offset_ms: int = 0, hotwords=()
+    ) -> list[dict]:
+        if self.file_model:
+            result = transcribe_file(
+                self._get_client(),
+                self.base_url,
+                self._api_key,
+                self.file_model,
+                audio,
+                language,
+                hotwords=hotwords,
+                sleep=self._sleep,
+            )
+            return transcript_groups(result, duration_ms)
+        from concurrent.futures import ThreadPoolExecutor
+
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        del offset_ms
+        pcm = self._load_pcm_16k(audio)
+        if not len(pcm):
+            return []
+        actual_ms = min(duration_ms, round(len(pcm) * 1000 / 16000))
+        speech = get_speech_timestamps(
+            pcm.astype(np.float32) / 32768.0,
+            VadOptions(threshold=0.5, min_silence_duration_ms=450, speech_pad_ms=150, max_speech_duration_s=12.0),
+        )
+        raw_spans = [(max(0, s["start"] // 16), min(actual_ms, s["end"] // 16)) for s in speech]
+        spans = _merge_vad_spans(raw_spans, max_gap_ms=400, max_span_ms=12000)
+        if not spans and actual_ms > 0:
+            spans = [(0, min(actual_ms, 12000))]
+        if len(spans) <= 1:
+            rows = [self._transcribe_span(pcm, s, e, language) for s, e in spans]
+        else:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(spans))) as pool:
+                rows = list(pool.map(lambda span: self._transcribe_span(pcm, span[0], span[1], language), spans))
+        return [row for row in rows if row is not None]
+
+    def transcribe_sentence(self, audio: Path, language: str, *, beam_size: int = 1) -> list[dict]:
+        del beam_size
+        pcm = self._load_pcm_16k(audio)
+        dur_ms = round(len(pcm) * 1000 / 16000)
+        if dur_ms <= 0:
+            return []
+        row = self._transcribe_span(pcm, 0, dur_ms, language)
+        return [row] if row is not None else []
+
+
 def detect_direction(asr, audio: Path | np.ndarray, settings: Settings) -> dict | None:
     language, confidence = asr.detect_language(audio)
     if language in LANGUAGE_DIRECTIONS and confidence >= settings.values["asr"]["language_min_probability"]:
@@ -334,9 +630,52 @@ def detect_direction(asr, audio: Path | np.ndarray, settings: Settings) -> dict 
     return None
 
 
-def make_asr(settings: Settings, backend: str) -> MockASR | WhisperASR:
+def transcribe_recording(asr, path, direction, settings, duration_ms, hotwords=()):
+    """For full recordings detect direction and transcribe, submitting Filetrans only once."""
+    detection = None
+    if getattr(asr, "file_model", None):
+        language = settings.values["asr"]["lang"].get(direction)
+        groups = asr.transcribe(path, language, duration_ms=duration_ms, hotwords=hotwords)
+        if direction == "auto":
+            # Filetrans does not always supply a language tag. Probe measured speech,
+            # including recordings with long leading silence, without running local VAD.
+            pcm = asr._load_pcm_16k(path)
+            snippets = []
+            left = 16000 * 8
+            for group in groups:
+                part = pcm[group["start_ms"] * 16 : group["end_ms"] * 16][:left]
+                if len(part):
+                    snippets.append(part)
+                    left -= len(part)
+                if not left:
+                    break
+            if not snippets:
+                raise ValueError(LANGUAGE_UNCERTAIN)
+            _, lang = asr._call_asr(_pcm_to_wav_bytes(np.concatenate(snippets), 16000))
+            if lang not in LANGUAGE_DIRECTIONS:
+                raise ValueError(LANGUAGE_UNCERTAIN)
+            detection = {"direction": LANGUAGE_DIRECTIONS[lang], "language": lang, "model": asr.model_id}
+    else:
+        if direction == "auto":
+            detection = detect_direction(asr, path, settings)
+            if not detection:
+                raise ValueError(LANGUAGE_UNCERTAIN)
+            direction = detection["direction"]
+        groups = asr.transcribe(path, settings.values["asr"]["lang"][direction], duration_ms=duration_ms)
+    return groups, detection
+
+
+def uses_cloud_asr(settings: Settings) -> bool:
+    backend = os.getenv("CJVMT_ASR_BACKEND") or settings.values["asr"]["backend"]
+    return backend.strip() in {"qwen_asr_api", "dashscope_asr", "openai_compat"}
+
+
+def make_asr(settings: Settings, backend: str) -> MockASR | WhisperASR | CloudQwenASR:
     if backend == "mock":
         return MockASR()
-    if settings.values["asr"]["backend"] != "faster-whisper":
-        raise ValueError("当前实现支持 faster-whisper 语音识别。")
+    asr_backend = (os.getenv("CJVMT_ASR_BACKEND") or settings.values["asr"]["backend"]).strip()
+    if uses_cloud_asr(settings):
+        return CloudQwenASR(settings)
+    if asr_backend != "faster-whisper":
+        raise ValueError("当前实现支持 faster-whisper 或 qwen_asr_api 语音识别。")
     return WhisperASR(settings)

@@ -15,6 +15,7 @@ paths:
   cache: .cache/cjvmt
 
 asr:
+  file_model: qwen-audio-3.1-asr-flash-filetrans
   language_min_probability: 0.6
   backend: faster-whisper      # faster-whisper | hf-whisper（transformers 版，RTX 50 系上 faster-whisper 报错时用）| sensevoice-small
   hf_model: openai/whisper-large-v3-turbo   # backend 为 hf-whisper 时用
@@ -140,15 +141,17 @@ tone:                          # 语气保留，见 docs/tone_preservation.md �
 
 tts:                           # 语音层：带语气的译文语音（可选）
   enabled: true
-  backend: cosyvoice2          # 以官方仓库为准；装在单独的 Python 3.10 环境里，作为独立进程调用
+  backend: cosyvoice2          # 本地入口继续支持已有权重；百炼网页默认选择云端预设
   model: CosyVoice2-0.5B
-  mode: instruct_clone         # 原句声音作音色参考 + 语气指令
+  cloud_model: qwen-audio-3.1-tts-plus
+  preset_speakers: {zh: longanlingxin_v3.1, ja: longanfengyue_v3.1}
+  cloud_min_reference_sec: 5.0
   ref_audio_max_sec: 12.0
   ref_audio_pad_floor_sec: 0.5
   ref_audio_min_sec: 3.0       # 短句优先选同视频同人长句；无法确认分组时只用本句
-  max_speedup: 1.3             # 配音比原句长时最多加速到这个倍数
-  min_speed: 0.78              # 配音比原句短时允许放慢到的最低倍率（自然不失真）
-  tts_speed_range: [0.80, 1.20] # CosyVoice2 原生生成语速范围
+  max_speedup: 1.10             # 配音比原句长时最多加速到这个倍数
+  min_speed: 0.90              # 配音比原句短时允许放慢到的最低倍率（自然不失真）
+  tts_speed_range: [0.95, 1.05] # CosyVoice2 原生生成语速范围
   fade_ms: 18                  # 句首句尾淡入淡出，消除咔哒切换感
   background_duck_db: -65.0    # 关闭跨语种原声人声透传，避免日语配音中听出底层的中文说话声
   trim_silence_db: -42.0       # 裁去 TTS 首尾多余空白的电平阈值
@@ -158,7 +161,7 @@ tts:                           # 语音层：带语气的译文语音（可选�
   realtime_play: after_subtitle
   label_ai_generated: true     # 页面和视频里标明“AI 合成”
   intonation:                  # CREPE tiny 测原声基频，WORLD 迁移句级升降走势
-    enabled: true
+    enabled: false             # 默认保留目标语自身的字调与韵律
     frame_ms: 10
     min_f0_hz: 55
     max_f0_hz: 550

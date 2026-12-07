@@ -80,6 +80,7 @@ def split_sentences(groups: list[dict], direction: str, settings: Settings, dura
                     "text_asr": text,
                     "text_neutral": neutralize(text, settings),
                     "context": [line["text_neutral"] for line in prior[-turns:]] if turns else [],
+                    **({"speaker_id": chunk[0]["speaker_id"]} if chunk[0].get("speaker_id") is not None else {}),
                     "asr_warning": quality["warning"],
                     "asr_confidence": quality,
                 }
@@ -93,8 +94,11 @@ def split_sentences(groups: list[dict], direction: str, settings: Settings, dura
         del current[:cut]
 
     for group in groups:
-        words = group.get("words") or [group]
+        words = [group] if group.get("use_sentence_text") else group.get("words") or [group]
         evidence = {key: group[key] for key in ("avg_logprob", "no_speech_prob", "hallucination") if key in group}
+        if group.get("timestamp_source") == "filetrans":
+            flush()
+            evidence["speaker_id"] = group.get("speaker_id")
         for word in words:
             if current:
                 if word["start_ms"] - current[-1]["end_ms"] >= opts["pause_ms"]:

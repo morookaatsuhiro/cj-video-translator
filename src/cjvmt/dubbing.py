@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import logging
 import os
 import re
 import selectors
@@ -9,16 +10,19 @@ import signal
 import subprocess
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import lru_cache
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, Timer
+from time import monotonic
 
 import numpy as np
 
 from cjvmt.asr import NUMBER, revise_lines
 from cjvmt.backends import Request
+from cjvmt.bailian_tts import BailianTTS, credentials
 from cjvmt.clip import read_wav, write_wav
 from cjvmt.config import Settings
 from cjvmt.media import ffmpeg, probe, video_encode
@@ -28,6 +32,18 @@ from cjvmt.store import read_json, read_jsonl, write_json, write_text
 from cjvmt.translate import Translator, model_json_object
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+_LOGGER = logging.getLogger(__name__)
+DEFAULT_TTS_IDLE_SEC = 600.0  # Auto-unload resident CosyVoice2 after 10 min idle to free RTX 5060 VRAM
+
+
+def tts_idle_timeout_sec() -> float:
+    raw = os.getenv("CJVMT_TTS_IDLE_SEC")
+    if raw is None or not raw.strip():
+        return DEFAULT_TTS_IDLE_SEC
+    try:
+        return max(0.0, float(raw.strip()))
+    except ValueError:
+        return DEFAULT_TTS_IDLE_SEC
 
 
 @lru_cache(maxsize=1)
@@ -56,8 +72,49 @@ class _CosyVoiceDaemon:
         self.lock = Lock()
         self.process: subprocess.Popen | None = None
         self.key: tuple[Path, Path, Path] | None = None
+        self._timer: Timer | None = None
+        self._last_used: float = 0.0
 
-    def close(self) -> None:
+    def _cancel_timer(self) -> None:
+        timer = self._timer
+        self._timer = None
+        if timer is not None:
+            timer.cancel()
+
+    def _arm_idle_timer(self) -> None:
+        self._cancel_timer()
+        timeout = tts_idle_timeout_sec()
+        if timeout <= 0 or self.process is None:
+            return
+        self._last_used = monotonic()
+        timer = Timer(timeout, self._idle_release, args=(timeout,))
+        timer.daemon = True
+        timer.name = "cosyvoice-idle-vram-release"
+        self._timer = timer
+        timer.start()
+
+    def _idle_release(self, timeout: float) -> None:
+        with self.lock:
+            if self.process is None or self.process.poll() is not None:
+                self._cancel_timer()
+                return
+            if monotonic() - self._last_used + 0.05 < timeout:
+                return
+            _LOGGER.info("CosyVoice2 resident daemon idle for %.0fs; unloading to release GPU VRAM.", timeout)
+            self._close_unlocked()
+
+    def status(self) -> dict:
+        with self.lock:
+            alive = self.process is not None and self.process.poll() is None
+            idle_sec = round(max(0.0, monotonic() - self._last_used), 1) if (alive and self._last_used > 0) else None
+            return {
+                "resident_alive": alive,
+                "idle_sec": idle_sec,
+                "idle_timeout_sec": tts_idle_timeout_sec(),
+            }
+
+    def _close_unlocked(self) -> None:
+        self._cancel_timer()
         process = self.process
         self.process = None
         self.key = None
@@ -79,16 +136,20 @@ class _CosyVoiceDaemon:
         if process.stdout:
             process.stdout.close()
 
+    def close(self) -> None:
+        with self.lock:
+            self._close_unlocked()
+
     def _read(self, timeout: float) -> dict:
         assert self.process and self.process.stdout
         with selectors.DefaultSelector() as sel:
             sel.register(self.process.stdout, selectors.EVENT_READ)
             if not sel.select(timeout):
-                self.close()
+                self._close_unlocked()
                 raise RuntimeError("CosyVoice 常驻进程响应超时。")
             line = self.process.stdout.readline()
         if not line:
-            self.close()
+            self._close_unlocked()
             raise RuntimeError("CosyVoice 常驻进程提前退出。")
         return json.loads(line)
 
@@ -98,8 +159,9 @@ class _CosyVoiceDaemon:
         env = {**os.environ, "HF_HUB_OFFLINE": "1"}
         env["LD_LIBRARY_PATH"] = env.get("CJVMT_LOCAL_OMNI_LD_LIBRARY_PATH", "")
         with self.lock:
+            self._cancel_timer()
             if self.process is None or self.process.poll() is not None or self.key != key:
-                self.close()
+                self._close_unlocked()
                 daemon_log = settings.path("cache") / "cosyvoice_daemon.log"
                 daemon_log.parent.mkdir(parents=True, exist_ok=True)
                 with daemon_log.open("a", encoding="utf-8") as stream:
@@ -122,12 +184,13 @@ class _CosyVoiceDaemon:
                     )
                 self.key = key
                 if not self._read(240).get("ready"):
-                    self.close()
+                    self._close_unlocked()
                     raise RuntimeError("CosyVoice 常驻服务初始化失败。")
             assert self.process and self.process.stdin
             self.process.stdin.write(json.dumps({"request": str(request)}, ensure_ascii=False) + "\n")
             self.process.stdin.flush()
             reply = self._read(float(settings.values["tts"]["timeout_sec"]))
+            self._arm_idle_timer()
             if "error" in reply:
                 write_text(log, f"CosyVoice daemon error: {reply['error']}\n")
                 raise RuntimeError(f"CosyVoice 合成失败：{reply['error']}")
@@ -136,6 +199,18 @@ class _CosyVoiceDaemon:
 
 _COSY_DAEMON = _CosyVoiceDaemon()
 atexit.register(_COSY_DAEMON.close)
+
+
+def release_tts_daemon() -> bool:
+    """Immediately unload the resident CosyVoice2 daemon to reclaim GPU VRAM."""
+    was_alive = _COSY_DAEMON.status()["resident_alive"]
+    _COSY_DAEMON.close()
+    return was_alive
+
+
+def tts_daemon_status() -> dict:
+    return _COSY_DAEMON.status()
+
 
 DUBBABLE = {"webcam", "uploaded", "own", "provided"}
 TARGET = {"ja2zh": ("zh", "普通话"), "zh2ja": ("ja", "日语")}
@@ -220,6 +295,8 @@ def runtime(settings: Settings) -> tuple[Path, Path, Path]:
 
 
 def enabled(settings: Settings) -> bool:
+    if settings.dub_voice in {"preset", "clone"}:
+        return settings.values["tts"]["enabled"] and bool(credentials(settings))
     python, repo, model = runtime(settings)
     weights = ("cosyvoice2.yaml", "llm.pt", "flow.pt", "hift.pt", "speech_tokenizer_v2.onnx", "campplus.onnx")
     files = (python, repo / "cosyvoice/cli/cosyvoice.py", *(model / name for name in weights))
@@ -280,16 +357,21 @@ def voice_reference(
     minimum = opts["ref_audio_min_sec"] * 1000
     maximum = round(opts.get("ref_audio_max_sec", 12) * 1000)
     # Re-ASR can reuse a line ID with different boundaries. Its old speaker label is then ambiguous.
-    if end - start < minimum and (group.get("start_ms"), group.get("end_ms")) == (start, end) and len(ids) == 1:
+    if (group.get("start_ms"), group.get("end_ms")) == (start, end) and len(ids) == 1:
         candidates = [
-            (candidate["speech_ms"] / (candidate["end_ms"] - candidate["start_ms"]), key, candidate)
+            (
+                candidate["speech_ms"] / (candidate["end_ms"] - candidate["start_ms"]),
+                candidate["speech_ms"],
+                key,
+                candidate,
+            )
             for key, candidate in annotations.items()
             if candidate.get("speaker_ids") == ids
             and 0 <= candidate["start_ms"] < candidate["end_ms"] <= len(samples) * 1000 / rate
             and minimum <= candidate.get("speech_ms", 0) <= candidate["end_ms"] - candidate["start_ms"] <= maximum
         ]
         if candidates:
-            _, ref_id, candidate = max(candidates, key=lambda item: item[:2])
+            _, _, ref_id, candidate = max(candidates, key=lambda item: item[:3])
             start, end = candidate["start_ms"], candidate["end_ms"]
     start += max(0, (end - start - maximum) // 2)
     end = min(end, start + maximum)
@@ -300,6 +382,41 @@ def voice_reference(
     # Very short clips need enough samples for feature extraction. Silence cannot introduce a neighbouring voice.
     pad = max(0, round(rate * opts.get("ref_audio_pad_floor_sec", 0.5)) - len(wave))
     return np.pad(wave, (0, pad)) if pad else wave, info
+
+
+def cloud_voice_references(annotations: dict, duration_ms: int, opts: dict) -> dict:
+    """Choose one continuous clip per speaker, joining adjacent turns across short pauses."""
+    minimum = round(opts["cloud_min_reference_sec"] * 1000)
+    maximum = round(opts["ref_audio_max_sec"] * 1000)
+    selected, ranks = {}, {}
+    window = []
+    previous_speaker = None
+    for key, row in sorted(annotations.items(), key=lambda item: item[1]["start_ms"]):
+        ids = row.get("speaker_ids", [])
+        start, end = row["start_ms"], row["end_ms"]
+        speech = row.get("speech_ms", 0)
+        if len(ids) != 1 or not 0 < speech <= end - start or not 0 <= start < end <= duration_ms:
+            window = []
+            previous_speaker = None
+            continue
+        speaker = ids[0]
+        if speaker != previous_speaker or (window and not 0 <= start - window[-1][2] <= 500):
+            window = []
+        previous_speaker = speaker
+        window.append((key, start, end, speech))
+        while len(window) > 1 and end - window[0][1] > maximum:
+            window.pop(0)
+        for offset, (first, begin, _, _) in enumerate(window):
+            # For an overlong turn, count only speech guaranteed to remain after clipping.
+            clipped_end = min(begin + maximum, end)
+            voiced = sum(part[3] for part in window[offset:]) - (end - clipped_end)
+            if voiced < minimum:
+                continue
+            rank = (min(voiced, 10000), voiced / (clipped_end - begin))
+            if speaker not in ranks or rank > ranks[speaker]:
+                ranks[speaker] = rank
+                selected[speaker] = {"line_id": first, "start_ms": begin, "end_ms": clipped_end}
+    return selected
 
 
 def duration_hint(direction: str, slot_ms: int) -> str:
@@ -465,13 +582,40 @@ def synthesize(
 
 
 def spoken_draft(text: str, source: str, language: str, settings: Settings) -> str:
+    if language == "zh":
+        return re.sub(
+            r"(?<![0-9])([12][0-9]{3})(?=年)",
+            lambda m: m[1].translate(str.maketrans("0123456789", "零一二三四五六七八九")),
+            text,
+        )
     if language != "ja":
         return text
     readings = {t["target"]: t["reading"] for t in settings.matched_terms(source) if t["reading"]}
     if readings:
         pattern = "|".join(re.escape(word) for word in sorted(readings, key=len, reverse=True))
         text = re.sub(pattern, lambda match: readings[match[0]], text)
-    return japanese_to_kana(text)
+    return text if settings.dub_voice in {"preset", "clone"} else japanese_to_kana(text)
+
+
+def valid_dub_language(text: str, language: str, terms: list[str]) -> bool:
+    if not text.strip():
+        return False
+    if language == "zh":
+        for term in sorted(filter(None, terms), key=len, reverse=True):
+            text = text.replace(term, "")
+        return not re.search(r"[ぁ-ゖァ-ヺｦ-ﾟ]", text)
+    return True
+
+
+def alignment_tempo(length, target, available, rate, native_speed, opts):
+    # Both the native voice speed and FFmpeg tempo contribute to the final bound.
+    fastest = max(1.0, opts["max_speedup"] / native_speed)
+    slowest = min(1.0, opts["min_speed"] / native_speed)
+    if length > available:
+        return min(length / available, fastest)
+    if target >= round(1.2 * rate) and length < target * 0.90:
+        return max(slowest, length / (target * 0.94))
+    return 1.0
 
 
 def faithful_compaction(original: str, candidate: str, targets: list[str]) -> bool:
@@ -487,20 +631,40 @@ def entailment_confirmed(reply: str) -> bool:
     return result.get("certain") is True and result.get("unsupported") == []
 
 
-def shorten_overruns(settings, translator, lines, requests, work, run, direction, language, prosody, release, progress):
+def shorten_overruns(
+    settings,
+    translator,
+    lines,
+    requests,
+    work,
+    run,
+    direction,
+    language,
+    prosody,
+    release,
+    progress,
+    *,
+    render=None,
+    duration_ms=None,
+):
     """Use measured audio, then validate wording and accept only a shorter second recording."""
     if not hasattr(translator, "infer_batch"):
         return
+    render = render or synthesize
     proposals = []
     slots = []
     for idx, (row, req) in enumerate(zip(lines, requests, strict=True)):
         wave, sr = read_wav(Path(req["output"]))
-        slot = row["end_ms"] - row["start_ms"]
+        next_start = lines[idx + 1]["start_ms"] if idx + 1 < len(lines) else duration_ms
+        slot = max(row["end_ms"], next_start or row["end_ms"]) - row["start_ms"]
         if len(wave) * 1000 / sr <= slot * settings.values["tts"]["max_speedup"]:
             continue
         row["first_tts_ms"] = round(len(wave) * 1000 / sr)
         draft = row["translation"]
-        user = json.dumps({"字幕定稿": draft, "原句": row["original"], "目标时长毫秒": slot}, ensure_ascii=False)
+        user = json.dumps(
+            {"目标语言": TARGET[direction][1], "字幕定稿": draft, "原句": row["original"], "目标时长毫秒": slot},
+            ensure_ascii=False,
+        )
         user += duration_hint(direction, slot) + settings.terminology_note(row["original"])
         request = Request(
             system=settings.prompts["dub_compact"],
@@ -523,7 +687,9 @@ def shorten_overruns(settings, translator, lines, requests, work, run, direction
             original, candidate = row["translation"], pred["text"].strip()
             terms = settings.matched_terms(row["original"])
             targets = [term["target"] for term in terms]
-            if not faithful_compaction(original, candidate, targets):
+            if not valid_dub_language(candidate, language, targets) or not faithful_compaction(
+                original, candidate, targets
+            ):
                 continue
             for order, (premise, claim) in enumerate(((original, candidate), (candidate, original))):
                 req = Request(
@@ -562,7 +728,7 @@ def shorten_overruns(settings, translator, lines, requests, work, run, direction
     if not accepted:
         return
     try:
-        synthesize(settings, retry, retry_requests, run / "dubbing-compact.log")
+        render(settings, retry, retry_requests, run / "dubbing-compact.log")
     except (RuntimeError, OSError):
         return
     second = read_json(retry / "prosody.json") if (retry / "prosody.json").is_file() else None
@@ -591,13 +757,14 @@ def generate_dub(
     source = run / "media/source.mp4"
     original = run / "media/audio.wav"
     samples, source_rate = read_wav(original)
-    if not samples.any():
+    if not samples.any() and settings.dub_voice not in {"preset", "clone"}:
         raise ValueError("原视频没有可用的人声参考。")
     source_info = probe(source, settings)
     duration = source_info["duration_ms"]
     opts = settings.values["tts"]
     rate = opts["sample_rate"]
-    intonation = opts.get("intonation", {}).get("enabled", False)
+    cloud = settings.dub_voice in {"preset", "clone"}
+    intonation = not cloud and opts.get("intonation", {}).get("enabled", False)
     language, language_name = TARGET[manifest["direction"]]
     direction = manifest["direction"]
     lines = sorted(
@@ -632,6 +799,11 @@ def generate_dub(
     speaker_file = run / "speakers.json"
     speaker_data = read_json(speaker_file) if speaker_file.is_file() else {}
     annotations = speaker_data.get("lines", {}) if speaker_data.get("status") == "complete" else {}
+    clone_refs = (
+        cloud_voice_references(annotations, round(len(samples) * 1000 / source_rate), opts)
+        if settings.dub_voice == "clone"
+        else {}
+    )
     with TemporaryDirectory(dir=run) as temporary:
         work = Path(temporary)
         requests = []
@@ -640,11 +812,30 @@ def generate_dub(
         scene_tasks: list[tuple[int, dict, Path]] = []
         need_scene = bool(source_info["width"] and settings.values["prompt_modes"].get("object_grounding", False))
         for index, row in enumerate(lines):
-            reference = work / f"ref-{index}.wav"
-            voice, reference_info = voice_reference(samples, source_rate, row, annotations, opts)
-            write_wav(reference, voice, source_rate)
+            reference = reference_info = None
+            if settings.dub_voice == "clone":
+                group = annotations.get(row["line_id"], {})
+                same_turn = (group.get("start_ms"), group.get("end_ms")) == (row["start_ms"], row["end_ms"])
+                ids = group.get("speaker_ids", [])
+                info = clone_refs.get(ids[0]) if same_turn and len(ids) == 1 else None
+                if info:
+                    reference = work / f"ref-{info['start_ms']}-{info['end_ms']}.wav"
+                    if not reference.exists():
+                        voice = sentence_audio(samples, source_rate, info["start_ms"], info["end_ms"])
+                        if voice.any():
+                            write_wav(reference, voice, source_rate)
+                    if reference.exists():
+                        reference_info = info
+            elif not cloud:
+                voice, reference_info = voice_reference(samples, source_rate, row, annotations, opts)
+                reference = work / f"ref-{index}.wav"
+                write_wav(reference, voice, source_rate)
             observation = row.get("observation")
             translation = row.get("translation")
+            terms = [t["target"] for t in settings.matched_terms(row["original"])]
+            if translation and not valid_dub_language(translation, language, terms):
+                quick = row.get("quick") or ""
+                translation = quick if valid_dub_language(quick, language, terms) else None
             sentence = work / f"sentence-{index}.wav"
             if intonation or not observation or not translation:
                 write_wav(sentence, sentence_audio(samples, source_rate, row["start_ms"], row["end_ms"]), source_rate)
@@ -759,12 +950,17 @@ def generate_dub(
             row["tts_text"] = spoken_text
             row["observation"] = item["observation"]
             slot_ms = max(300, row["end_ms"] - row["start_ms"])
-            tts_speed = estimate_tts_speed(row["translation"], language, slot_ms, speed_range)
+            terms = [t["target"] for t in settings.matched_terms(row["original"])]
+            if not valid_dub_language(row["translation"], language, terms):
+                raise ValueError(f"{row['line_id']} 的配音稿未通过目标语检查，请检查译文。")
+            tts_speed = 1.0 if cloud else estimate_tts_speed(row["translation"], language, slot_ms, speed_range)
             requests.append(
                 {
                     "text": spoken_text,
+                    "language": language,
+                    "clone_eligible": settings.dub_voice == "clone" and bool(item["reference_info"]),
                     "instruction": voice_instructions(settings, language_name, item["observation"], tts_speed),
-                    "reference": str(item["reference"]),
+                    "reference": str(item["reference"]) if item["reference"] else None,
                     "reference_info": item["reference_info"],
                     "source_sentence": str(item["sentence"]) if intonation else None,
                     "output": str(work / f"voice-{item['index']}.wav"),
@@ -777,25 +973,27 @@ def generate_dub(
 
         release_translation()
         progress("正在合成目标语言语音并匹配原声语调" if intonation else "正在合成目标语言语音")
-        synthesize(settings, work, requests, run / "dubbing.log", on_synthesis_progress)
-        evidence = work / "prosody.json"
-        prosody = read_json(evidence) if evidence.is_file() else None
-        shorten_overruns(
-            settings,
-            translator,
-            lines,
-            requests,
-            work,
-            run,
-            direction,
-            language,
-            prosody,
-            release_translation,
-            progress,
-        )
+        with BailianTTS(settings, run) if cloud else nullcontext() as service:
+            render = service.synthesize if service else synthesize
+            render(settings, work, requests, run / "dubbing.log", on_synthesis_progress)
+            evidence = work / "prosody.json"
+            prosody = read_json(evidence) if evidence.is_file() else None
+            shorten_overruns(
+                settings,
+                translator,
+                lines,
+                requests,
+                work,
+                run,
+                direction,
+                language,
+                prosody,
+                release_translation,
+                progress,
+                render=render,
+                duration_ms=duration,
+            )
         progress("正在对齐语音并导出视频")
-        min_speed = float(opts.get("min_speed", 0.78))
-        max_speedup = float(opts["max_speedup"])
         fade_ms = int(opts.get("fade_ms", 18))
         duck_db = float(opts.get("background_duck_db", -28.0))
         parts, mask_parts, captions = [], [], []
@@ -811,13 +1009,7 @@ def generate_dub(
             nom_target = max(1, nom_end - nom_start)
             next_start = lines[index + 1]["start_ms"] if index + 1 < len(lines) else duration
             nom_avail = max(1, round(max(row["end_ms"], next_start) * rate / 1000) - nom_start)
-            nom_atempo = 1.0
-            if len(voice) > nom_avail:
-                nom_atempo = min(len(voice) / nom_avail, max_speedup)
-            elif len(voice) > nom_target * 1.12:
-                nom_atempo = min(len(voice) / (nom_target * 1.05), min(1.22, max_speedup))
-            elif nom_target >= round(1.2 * rate) and len(voice) < nom_target * 0.90:
-                nom_atempo = max(min_speed, min(1.0, len(voice) / (nom_target * 0.94)))
+            nom_atempo = alignment_tempo(len(voice), nom_target, nom_avail, rate, request["speed"], opts)
             loaded_voices.append((voice, nom_atempo))
             if abs(nom_atempo - 1.0) > 0.025:
                 pre_atempo_tasks.append((index, request["output"], nom_atempo, work / f"aligned-{index}.wav"))
@@ -848,13 +1040,7 @@ def generate_dub(
             available = max(1, round(window_end * rate / 1000) - slot_start)
 
             # Bidirectional tempo alignment: speed up long clips and gently slow down overly short clips.
-            atempo = 1.0
-            if len(raw_voice) > available:
-                atempo = min(len(raw_voice) / available, max_speedup)
-            elif len(raw_voice) > slot_target * 1.12:
-                atempo = min(len(raw_voice) / (slot_target * 1.05), min(1.22, max_speedup))
-            elif slot_target >= round(1.2 * rate) and len(raw_voice) < slot_target * 0.90:
-                atempo = max(min_speed, min(1.0, len(raw_voice) / (slot_target * 0.94)))
+            atempo = alignment_tempo(len(raw_voice), slot_target, available, rate, request["speed"], opts)
 
             if abs(atempo - 1.0) > 0.025:
                 cached = pre_aligned.get(index)
@@ -896,7 +1082,8 @@ def generate_dub(
                     "dub_script": row.get("dub_script", row["translation"]),
                     **({"first_tts_ms": row["first_tts_ms"]} if "first_tts_ms" in row else {}),
                     **({"tts_text": row["tts_text"]} if row.get("tts_text") != row["translation"] else {}),
-                    "voice_reference": request["reference_info"],
+                    **({"voice_reference": request["reference_info"]} if request.get("reference_info") else {}),
+                    **({k: request[k] for k in ("voice_mode", "preset_speaker") if k in request}),
                     **(
                         {"object_evidence": row["observation"]["object_evidence"]}
                         if row["observation"].get("object_evidence")
@@ -1001,7 +1188,8 @@ def generate_dub(
     }
     return {
         "status": "complete",
-        "model": opts["model"],
+        "model": opts["cloud_model"] if cloud else opts["model"],
+        "voice_profile": settings.dub_voice or "cosyvoice2",
         "language": language,
         "label": "AI 合成配音",
         "lines": captions,

@@ -43,4 +43,8 @@ def make_backend(settings: Settings, name: str) -> Backend:
         from cjvmt.backends.local_omni import LocalOmni
 
         return LocalOmni(settings)
+    if name == "openai_compat":
+        from cjvmt.backends.openai_compat import OpenAICompatBackend
+
+        return OpenAICompatBackend(settings)
     raise ValueError(f"后端 {name} 未启用。")

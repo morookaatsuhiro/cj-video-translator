@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f5f7f8">
   <title>CJ-VMT · 中日多模态视频翻译</title>
-  <link rel="stylesheet" href="./app.css?v=20261127-2">
+  <link rel="stylesheet" href="./app.css?v=20261130-5">
   <script id="app-data" type="application/json">__CJVMT_DATA__</script>
-  <script defer src="./webcam.js?v=20261125-progress"></script>
-  <script defer src="./app.js?v=20261127-2"></script>
+  <script defer src="./webcam.js?v=20261130-5"></script>
+  <script defer src="./app.js?v=20261130-5"></script>
 </head>
 <body>
   <header class="top"><div class="shell top-inner">
@@ -39,7 +39,6 @@
             <fieldset class="source-tabs"><legend class="visually-hidden">视频来源</legend>
               <label><input type="radio" name="source" value="upload" checked><span>上传视频</span></label>
               <label><input type="radio" name="source" value="webcam"><span>摄像头</span></label>
-              <label><input type="radio" name="source" value="sample"><span>示例片段</span></label>
             </fieldset>
             <label class="toggle dub-pill" id="dub-request" hidden>
               <input name="dub" type="checkbox" value="1" checked disabled>
@@ -47,19 +46,22 @@
             </label>
           </div>
 
+          <label id="dub-voice-setting" hidden>配音声音
+            <select id="upload-dub-voice" name="dub_voice"></select>
+          </label>
           <div class="input-grid">
             <label class="upload" id="upload-source">
               <span class="upload-icon" aria-hidden="true">↑</span>
               <span><strong>选择本地视频</strong><small id="file-name">MP4 · MOV · WebM</small></span>
               <input name="video" type="file" accept="video/*">
             </label>
-            <label id="sample-source" hidden>
-              <span class="visually-hidden">示例片段</span>
-              <select name="sample" id="sample"><option value="">选择内置演示片段…</option></select>
-            </label>
             <div class="source-camera" id="camera-source" hidden>
               <span class="camera-dot" aria-hidden="true"></span>
               <span>使用本机摄像头与麦克风实时采集（需在 localhost 或 HTTPS 下授权）</span>
+              <label class="toggle simul-pill" id="webcam-simul-pill" hidden>
+                <input name="webcam_simul" id="webcam-simul" type="checkbox" value="1" checked>
+                <span>同声实时传译（边说边译 + 译声播报）</span>
+              </label>
             </div>
             <button class="primary" id="start" type="submit" disabled>开始翻译 <span aria-hidden="true">→</span></button>
           </div>
@@ -83,9 +85,10 @@
                 </select>
               </label>
               <label id="workflow-setting">处理方式
-                <select name="workflow">
-                  <option value="fast" selected>极速全速处理（免等原速播放，推荐上传）</option>
-                  <option value="live">按原速实时模拟播放</option>
+                <select name="workflow" id="workflow-select">
+                  <option value="fast" selected>极速双通道并发处理（推荐上传）</option>
+                  <option value="simultaneous" id="workflow-simul-opt" hidden>同声实时传译（边说边译边播 · 豆包级）</option>
+                  <option value="live">按原速两阶段实时模拟播放</option>
                   <option value="offline">离线分析 · 四条件对照</option>
                 </select>
               </label>
@@ -116,17 +119,27 @@
           </div>
           <div class="player" id="live-player">
             <video id="live-video" playsinline hidden></video>
+            <canvas id="live-hud" class="vision-hud" hidden></canvas>
+            <div id="live-vision-bar" class="vision-bar" hidden></div>
             <div class="empty-video" id="live-empty">
               <span aria-hidden="true">▷</span>
-              <strong>选择示例、上传视频或开启摄像头</strong>
-              <small>点击「开始翻译」后将同步展示视频与两阶段双语字幕</small>
+              <strong>上传视频或开启摄像头</strong>
+              <small>点击「开始翻译」后将同步展示视频、实时视觉识别框与流式双语字幕</small>
             </div>
             <div id="overlay" class="overlay" hidden></div>
           </div>
           <div class="player-tools media-bar">
             <span class="subtle" id="live-audio" hidden>原声</span>
             <button id="resume-play" class="secondary" type="button" hidden>开始播放</button>
-            <label id="live-sound" class="toggle" hidden><input id="live-mute" type="checkbox"> 静音</label>
+            <label id="live-sound" class="toggle" hidden><input id="live-mute" type="checkbox"> 静音原声</label>
+            <label id="live-tts-toggle" class="toggle" hidden><input id="live-tts-on" type="checkbox" checked> 实时译声播报</label>
+            <label id="echo-guard-toggle" class="toggle" hidden title="播报译声时自动抑制麦克风，避免扬声器外放回声自激"><input id="echo-guard-on" type="checkbox" checked> 播报防回声</label>
+            <label id="live-hud-toggle" class="toggle" hidden><input id="live-hud-on" type="checkbox" checked> 识别框 HUD</label>
+            <div class="mic-meter" id="mic-meter" hidden aria-label="麦克风输入电平">
+              <span class="mic-label" id="mic-label">麦克风</span>
+              <span class="mic-bar"><span class="mic-bar-fill" id="mic-bar-fill"></span></span>
+            </div>
+            <button id="mic-pause" class="secondary compact-btn" type="button" hidden>暂停收音</button>
             <button id="stop-camera" class="danger-btn" type="button" hidden>结束录制</button>
             <span class="spacer"></span>
             <button id="open-result" class="secondary" type="button" hidden>在结果回放中查看 →</button>
@@ -194,11 +207,13 @@
                 </div>
               </div>
               <div class="head-actions">
-                <div class="seg-switch" id="dub-switch" hidden role="group" aria-label="切换原声或 AI 配音">
+                <div class="seg-switch" id="dub-switch" hidden role="group" aria-label="切换原声、同传译声或 AI 配音">
                   <button type="button" data-ver="original">原声</button>
-                  <button type="button" data-ver="dub" id="dub-ver-btn">AI 合成配音</button>
+                  <button type="button" data-ver="live_dub" id="live-dub-ver-btn" hidden>同传译声</button>
+                  <button type="button" data-ver="dub" id="dub-ver-btn" hidden>AI 合成配音</button>
                   <select id="replay-version" class="visually-hidden" aria-hidden="true">
                     <option value="dub">AI 合成配音</option>
+                    <option value="live_dub">同传译声</option>
                     <option value="original">原声</option>
                   </select>
                 </div>
@@ -206,10 +221,15 @@
               </div>
             </div>
 
-            <div class="player"><video id="replay-video" controls playsinline></video></div>
+            <div class="player" id="replay-player">
+              <video id="replay-video" controls playsinline></video>
+              <canvas id="replay-hud" class="vision-hud" hidden></canvas>
+              <div id="replay-vision-bar" class="vision-bar" hidden></div>
+            </div>
 
             <div class="stage-foot">
               <label class="toggle" id="replay-caption" hidden><input id="captions" type="checkbox" checked> 画面字幕</label>
+              <label class="toggle" id="replay-hud-toggle" hidden><input id="replay-hud-on" type="checkbox" checked> 识别框 HUD</label>
               <span class="prosody-note" id="dub-prosody-pill" hidden></span>
               <span class="prosody-note" id="dub-timing-pill" hidden></span>
               <span class="subtle" id="replay-buffer" role="status" hidden></span>
@@ -218,6 +238,10 @@
               <a class="subtle-link" id="attribution" target="_blank" rel="noopener" hidden></a>
             </div>
 
+            <label id="replay-dub-setting" hidden>配音声音
+              <select id="replay-dub-voice" name="dub_voice" form="dub-form"></select>
+            </label>
+            <button type="button" id="redub-btn" class="secondary compact-btn" hidden>用所选声音重新配音</button>
             <form class="dub-callout" id="dub-form" hidden>
               <label class="toggle"><input name="consent" type="checkbox" value="1" required> 已取得说话人许可，生成跨语种 AI 配音</label>
               <button class="secondary compact-btn" type="submit">生成 AI 配音</button>
@@ -295,6 +319,10 @@
                 <strong>AI 配音视频（MP4）</strong>
                 <span>保留原画面，含译制音轨、原声备轨与 AI 标识</span>
               </a>
+              <a class="export-item" id="live-dub-download" download="live-simul-dub.wav" hidden>
+                <strong>同声传译译声（WAV）</strong>
+                <span>实时同声传译过程中生成的连续目标语配音</span>
+              </a>
               <a class="export-item" id="replay-video-download" download hidden>
                 <strong>原声视频（MP4）</strong>
                 <span>标准化后的源视频与原始音轨</span>
@@ -311,7 +339,6 @@
 
             <div class="compat-row" id="replay-format" hidden>
               <label class="toggle" title="仅当当前浏览器无法正常播放 MP4 画面时勾选"><input id="replay-compat" type="checkbox"> 使用 WebM 兼容格式播放（部分浏览器画面异常时开启）</label>
-              <button type="button" id="redub-btn" class="secondary compact-btn" hidden>重新生成 AI 配音（双向语速对齐）</button>
             </div>
           </div>
         </div>
@@ -331,7 +358,7 @@
         <div class="takeaways" id="experiment-kpis"></div>
       </div>
 
-      <!-- Interactive Grouped Visual Chart -->
+      <!-- Interactive Grouped WMT26 Multimodal Comparison Chart -->
       <div class="card exp-chart-card">
         <div class="exp-controls">
           <div class="metric-pills" id="experiment-metric-pills" role="group" aria-label="快捷切换核心评测指标"></div>
@@ -347,7 +374,7 @@
 
       <!-- Collapsible Raw Numbers & Original Paper Charts -->
       <details class="card exp-raw-details">
-        <summary>查看完整统计明细表与原始论文柱状图</summary>
+        <summary>查看完整 WMT26 统计明细表与原始评测柱状图</summary>
         <div class="table-wrap" id="experiment-table" style="margin-top:12px;"></div>
         <div class="experiment-figures" id="experiment-figures" style="margin-top:16px;"></div>
       </details>

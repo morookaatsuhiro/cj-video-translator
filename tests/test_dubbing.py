@@ -105,6 +105,7 @@ def test_dub_retains_original_and_extends_video_for_long_translation(
     tmp_path, monkeypatch, direction, original, translation, track
 ):
     settings = Settings.load()
+    settings.values["tts"]["intonation"]["enabled"] = True
     media = tmp_path / "media"
     media.mkdir()
     source = media / "source.mp4"
@@ -163,7 +164,8 @@ def test_dub_retains_original_and_extends_video_for_long_translation(
     assert result["prosody"]["applied_lines"] == 1
     assert result["lines"][0]["intonation"]["status"] == "applied"
     assert result["lines"][0]["asr_recheck"] == review
-    assert 1950 < result["lines"][0]["end_ms"] < 2150
+    expected_end = 500 + 2000 / settings.values["tts"]["max_speedup"]
+    assert result["lines"][0]["end_ms"] == pytest.approx(expected_end, abs=60)
     assert translation in (media / "dub.srt").read_text()
     video = media / "dub.mp4"
     assert probe(video, settings)["duration_ms"] >= result["lines"][0]["end_ms"] - 40
@@ -212,7 +214,7 @@ def test_dub_slows_down_short_translation_to_match_speaker_window(tmp_path, monk
         (request,) = requests
         # CosyVoice2 receives a slower native speed hint for a short Chinese line in a 5s Japanese slot
         assert request["speed"] < 1.0
-        assert "语速稍慢" in request["instruction"]
+        assert request["speed"] >= settings.values["tts"]["tts_speed_range"][0]
         rate = settings.values["tts"]["sample_rate"]
         # Simulate a brisk 2.5s TTS output inside a 5.0s speaker window
         tone = (4000 * np.sin(np.arange(round(rate * 2.5)) * (2 * np.pi * 440 / rate))).astype("<i2")
@@ -221,9 +223,8 @@ def test_dub_slows_down_short_translation_to_match_speaker_window(tmp_path, monk
     monkeypatch.setattr(dubbing, "synthesize", synthesize)
     result = dubbing.generate_dub(tmp_path, manifest, settings, None, lambda: None, lambda _: None)
     timing = result["lines"][0]["timing"]
-    # Post-synthesis atempo slows down gently (0.78x) so 2.5s stretches to ~3.2s instead of finishing at 2.5s
-    assert timing["atempo"] < 0.85
-    assert timing["aligned_dur_ms"] > 3000
+    assert settings.values["tts"]["min_speed"] <= timing["effective_speed"] < 1.0
+    assert 2500 < timing["aligned_dur_ms"] < 2800
     assert result["timing"]["slowed_lines"] == 1
     assert not (media / "dub.wav").exists()
 
@@ -341,3 +342,54 @@ def test_entailment_accepts_single_fenced_object_only():
     assert dubbing.entailment_confirmed(reply)
     assert not dubbing.entailment_confirmed("YES! " + reply)
     assert not dubbing.entailment_confirmed(reply + "\n{}")
+
+
+def test_compact_draft_cannot_switch_to_japanese(tmp_path):
+    settings = Settings.load()
+    script = "啊？真的假的？"
+    row = dict(line_id="L1", original="え？マジで？", translation=script, start_ms=0, end_ms=400)
+    output = tmp_path / "voice.wav"
+    write_wav(output, np.ones(24000, dtype="<i2"), 24000)
+
+    class Editor:
+        def infer_batch(self, items):
+            assert len(items) == 1 and items[0][0].task == "dub_compact"
+            assert "普通话" in items[0][0].user
+            return [{"text": "え?マジで?"}]
+
+    def unexpected(*args):
+        pytest.fail("wrong-language draft was accepted")
+
+    req = {"output": str(output), "text": script}
+    dubbing.shorten_overruns(
+        settings,
+        Editor(),
+        [row],
+        [req],
+        tmp_path,
+        tmp_path,
+        "ja2zh",
+        "zh",
+        None,
+        lambda: None,
+        lambda _: None,
+        render=unexpected,
+    )
+    assert row.get("dub_script", script) == req["text"] == script
+    assert dubbing.valid_dub_language("她叫みゆ。", "zh", ["みゆ"])
+    assert not dubbing.valid_dub_language("みゆ说え？", "zh", ["みゆ"])
+
+
+def test_cloud_reference_joins_only_adjacent_confirmed_turns():
+    def turn(start, end, speakers):
+        return dict(start_ms=start, end_ms=end, speaker_ids=speakers, speech_ms=end - start - 100)
+
+    rows = {
+        "a": turn(0, 2800, [1]),
+        "b": turn(3100, 6000, [1]),
+        "c": turn(6000, 9300, [2]),
+        "d": turn(9400, 10000, [1, 2]),
+        "e": turn(10100, 14000, [2]),
+    }
+    ref = dubbing.cloud_voice_references(rows, 14000, Settings.load().values["tts"])
+    assert ref == {1: {"line_id": "a", "start_ms": 0, "end_ms": 6000}}

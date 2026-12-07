@@ -14,8 +14,9 @@ from cjvmt.checks import is_question_ja, is_question_zh, style_ja, uses_nin
 from cjvmt.clip import read_wav, write_wav
 from cjvmt.config import Settings
 from cjvmt.dubbing import runtime, translated_lines
+from cjvmt.filetrans import speaker_labels
 from cjvmt.media import executable
-from cjvmt.store import read_json, write_json
+from cjvmt.store import read_json, read_jsonl, write_json
 from cjvmt.translate import Translator, observation_data
 
 RESULT = "speakers.json"
@@ -93,15 +94,13 @@ def annotate(data: dict, lines: list[dict], direction: str) -> dict:
     return {**data, "speakers": summaries}
 
 
-def analyze(run: Path, manifest: dict, settings: Settings) -> dict:
-    from faster_whisper.vad import VadOptions, get_speech_timestamps
+def analyze(run: Path, manifest: dict, settings: Settings, recognizer=None) -> dict:
 
     started = perf_counter()
     audio = run / "media/audio.wav"
     waveform, rate = read_wav(audio)
     if rate != 16000:
         raise ValueError("Expected mono 16 kHz source audio")
-    speech = get_speech_timestamps(waveform.astype("float32") / 32768, VadOptions(min_silence_duration_ms=250))
     duration = len(waveform) * 1000 // rate
     lines = translated_lines(run, manifest)
     lines = [
@@ -112,6 +111,35 @@ def analyze(run: Path, manifest: dict, settings: Settings) -> dict:
     if not lines:
         raise ValueError("No time-aligned source subtitles found")
     python, _, model = runtime(settings)
+    file_model = getattr(recognizer, "file_model", None)
+    cloud_rows = None
+    if file_model:
+        archive = run / "asr.jsonl"
+        cache = run / "speaker-transcription.json"
+        if (manifest.get("asr") or {}).get("model") == file_model and archive.is_file():
+            groups = read_jsonl(archive)
+        else:
+            saved = read_json(cache) if cache.exists() else {}
+            if saved.get("model") == file_model:
+                groups = saved["groups"]
+            else:
+                groups = recognizer.transcribe(
+                    audio, settings.values["asr"]["lang"][manifest["direction"]], duration_ms=duration
+                )
+                write_json(cache, {"model": file_model, "groups": groups})
+        cloud_rows = speaker_labels(groups, lines)
+        basic = annotate({"lines": cloud_rows, "vision_status": "unavailable"}, lines, manifest["direction"])
+        basic.update(
+            status="complete", devices={"voice": file_model}, elapsed_ms=round((perf_counter() - started) * 1000)
+        )
+        if not python.is_file():
+            return basic
+        speech_ms = []
+    else:
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        speech = get_speech_timestamps(waveform.astype("float32") / 32768, VadOptions(min_silence_duration_ms=250))
+        speech_ms = [[s["start"] // 16, s["end"] // 16] for s in speech]
     face_model = Path(
         os.getenv("CJVMT_FACE_LANDMARKER", settings.root / ".cache/speaker-model/face_landmarker_v1.task")
     )
@@ -130,7 +158,8 @@ def analyze(run: Path, manifest: dict, settings: Settings) -> dict:
                 "embedding_model": str(model / "campplus.onnx"),
                 "face_model": str(face_model) if face_model.is_file() else None,
                 "face_detector": str(face_detector) if face_detector.is_file() else None,
-                "speech_ms": [[s["start"] // 16, s["end"] // 16] for s in speech],
+                "speech_ms": speech_ms,
+                "cloud_labels": cloud_rows,
                 "lines": [{k: row[k] for k in ("line_id", "start_ms", "end_ms")} for row in lines],
                 "status_file": str(run / STATUS),
             },
@@ -138,20 +167,30 @@ def analyze(run: Path, manifest: dict, settings: Settings) -> dict:
         env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "HF_HUB_OFFLINE": "1", "OPENBLAS_NUM_THREADS": "4"}
         env["LD_LIBRARY_PATH"] = env.get("CJVMT_LOCAL_OMNI_LD_LIBRARY_PATH", env.get("LD_LIBRARY_PATH", ""))
         worker = Path(__file__).with_name("speaker_worker.py")
-        with (run / "speakers.log").open("w", encoding="utf-8") as log:
-            subprocess.run(
-                [str(python), str(worker), str(request), str(output)],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                env=env,
-                check=True,
-                timeout=240,
-            )
+        try:
+            with (run / "speakers.log").open("w", encoding="utf-8") as log:
+                subprocess.run(
+                    [str(python), str(worker), str(request), str(output)],
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    check=True,
+                    timeout=240,
+                )
+        except (OSError, subprocess.SubprocessError):
+            if cloud_rows is None:
+                raise
+            basic["vision_status"] = "failed"
+            return basic
         result = annotate(read_json(output), lines, manifest["direction"])
     result.update(
         status="complete",
         elapsed_ms=round((perf_counter() - started) * 1000, 1),
-        devices={"voice": "CAMPPlus / CPU", "pitch": "WORLD / CPU", "video": "YuNet + MediaPipe Face Landmarker / CPU"},
+        devices={
+            "voice": file_model or "CAMPPlus / CPU",
+            "pitch": "WORLD / CPU",
+            "video": "YuNet + MediaPipe Face Landmarker / CPU",
+        },
     )
     return result
 
@@ -163,39 +202,95 @@ def add_model_tone(run: Path, direction: str, result: dict, translator: Translat
     audio, rate = read_wav(run / "media/audio.wav")
     labels = " / ".join(translator.settings.values["tone"]["labels"])
     status = "complete"
-    with TemporaryDirectory(prefix=".speaker-tone-", dir=run) as directory:
-        for index, (line, row) in enumerate(pending):
-            write_json(
-                run / STATUS,
-                {
-                    "status": "running",
-                    "message": "正在分析原声语气",
-                    "completed": index,
-                    "total": len(pending),
-                    "unit": "句",
-                },
-            )
-            wav = Path(directory) / f"{index}.wav"
-            start, end = (round(row[key] * rate / 1000) for key in ("start_ms", "end_ms"))
-            write_wav(wav, audio[start:end], rate)
-            request = Request(
-                system="你是语音分析助手，只标注提供的原声语气。不确定时直接写不确定。",
-                user=f"根据原声选择最接近的听感语气。可选：{labels}。只输出一行：4. 语气：标签；强度：弱/中/强。",
-                condition="T+A",
-                direction=direction,
-                source="",
-                max_tokens=80,
-                audio=wav,
-                task="observe",
-            )
-            try:
-                prediction = translator.infer(request, f"{run.name}:{line}:speaker-tone")
-            except (OSError, RuntimeError, ValueError):
-                status = "partial"
-                break
-            parsed = observation_data(prediction["text"], translator.settings)
-            if parsed["tone"] != "不确定":
-                row["tone"] = {key: parsed[key] for key in ("tone", "strength")}
+    if pending:
+        with TemporaryDirectory(prefix=".speaker-tone-", dir=run) as directory:
+            requests_and_rows: list[tuple[str, dict, Request, str]] = []
+            for index, (line, row) in enumerate(pending):
+                wav = Path(directory) / f"{index}.wav"
+                start, end = (round(row[key] * rate / 1000) for key in ("start_ms", "end_ms"))
+                write_wav(wav, audio[start:end], rate)
+                request = Request(
+                    system="你是语音分析助手，只标注提供的原声语气。不确定时直接写不确定。",
+                    user=f"根据原声选择最接近的听感语气。可选：{labels}。只输出一行：4. 语气：标签；强度：弱/中/强。",
+                    condition="T+A",
+                    direction=direction,
+                    source="",
+                    max_tokens=80,
+                    audio=wav,
+                    task="observe",
+                )
+                requests_and_rows.append((line, row, request, f"{run.name}:{line}:speaker-tone"))
+
+            if len(requests_and_rows) > 1 and hasattr(translator, "infer_batch"):
+                write_json(
+                    run / STATUS,
+                    {
+                        "status": "running",
+                        "message": "正在并发分析原声语气",
+                        "completed": 0,
+                        "total": len(requests_and_rows),
+                        "unit": "句",
+                    },
+                )
+                try:
+                    predictions = translator.infer_batch([(req, item_id) for _, _, req, item_id in requests_and_rows])
+                    for (_, row, _, _), prediction in zip(requests_and_rows, predictions, strict=True):
+                        parsed = observation_data(prediction["text"], translator.settings)
+                        if parsed["tone"] != "不确定":
+                            row["tone"] = {key: parsed[key] for key in ("tone", "strength")}
+                    write_json(
+                        run / STATUS,
+                        {
+                            "status": "running",
+                            "message": "正在并发分析原声语气",
+                            "completed": len(requests_and_rows),
+                            "total": len(requests_and_rows),
+                            "unit": "句",
+                        },
+                    )
+                except (OSError, RuntimeError, ValueError):
+                    # Fall back to per-line inference so partial results are still preserved.
+                    for index, (_, row, request, item_id) in enumerate(requests_and_rows):
+                        if row.get("tone"):
+                            continue
+                        write_json(
+                            run / STATUS,
+                            {
+                                "status": "running",
+                                "message": "正在分析原声语气",
+                                "completed": index,
+                                "total": len(requests_and_rows),
+                                "unit": "句",
+                            },
+                        )
+                        try:
+                            prediction = translator.infer(request, item_id)
+                        except (OSError, RuntimeError, ValueError):
+                            status = "partial"
+                            break
+                        parsed = observation_data(prediction["text"], translator.settings)
+                        if parsed["tone"] != "不确定":
+                            row["tone"] = {key: parsed[key] for key in ("tone", "strength")}
+            else:
+                for index, (_, row, request, item_id) in enumerate(requests_and_rows):
+                    write_json(
+                        run / STATUS,
+                        {
+                            "status": "running",
+                            "message": "正在分析原声语气",
+                            "completed": index,
+                            "total": len(requests_and_rows),
+                            "unit": "句",
+                        },
+                    )
+                    try:
+                        prediction = translator.infer(request, item_id)
+                    except (OSError, RuntimeError, ValueError):
+                        status = "partial"
+                        break
+                    parsed = observation_data(prediction["text"], translator.settings)
+                    if parsed["tone"] != "不确定":
+                        row["tone"] = {key: parsed[key] for key in ("tone", "strength")}
     result["model_tone"] = {
         "status": status,
         "labeled": sum(bool(row.get("tone")) for _, row in eligible_lines),

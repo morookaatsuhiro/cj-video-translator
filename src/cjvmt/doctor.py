@@ -24,13 +24,21 @@ def access(host: str) -> str:
 
 def deployment(settings: Settings) -> list[str]:
     asr = settings.values["asr"]
-    device = getenv("CJVMT_ASR_DEVICE", asr["device"])
-    local_asr = getenv("CJVMT_ASR_PATH")
-    whisper = f"本地权重 `{Path(local_asr).expanduser()}`" if local_asr else "从本地 Hugging Face 缓存解析"
-    if local_asr and not (Path(local_asr).expanduser() / "model.bin").is_file():
-        whisper += "（缺少 model.bin）"
-    revision = getenv("CJVMT_ASR_REVISION") or asr.get("revision") or "由本地缓存解析或未记录"
-    lines = [f"- faster-whisper `{asr['model']}`，设备配置 `{device}`，revision `{revision}`，{whisper}"]
+    asr_backend = (getenv("CJVMT_ASR_BACKEND") or asr["backend"]).strip()
+    if asr_backend in {"qwen_asr_api", "dashscope_asr", "openai_compat"}:
+        asr_model = (getenv("CJVMT_ASR_API_MODEL") or "qwen3-asr-flash").strip()
+        file_model = getenv("CJVMT_ASR_FILE_MODEL", asr.get("file_model", ""))
+        lines = [f"- 实时短句 ASR `{asr_model}`（本地 CPU Silero VAD）"]
+        if file_model:
+            lines.append(f"- 文件 ASR 和说话人标注 `{file_model}`（百炼异步转写）")
+    else:
+        device = getenv("CJVMT_ASR_DEVICE", asr["device"])
+        local_asr = getenv("CJVMT_ASR_PATH")
+        whisper = f"本地权重 `{Path(local_asr).expanduser()}`" if local_asr else "从本地 Hugging Face 缓存解析"
+        if local_asr and not (Path(local_asr).expanduser() / "model.bin").is_file():
+            whisper += "（缺少 model.bin）"
+        revision = getenv("CJVMT_ASR_REVISION") or asr.get("revision") or "由本地缓存解析或未记录"
+        lines = [f"- faster-whisper `{asr['model']}`，设备配置 `{device}`，revision `{revision}`，{whisper}"]
     try:
         backend = LocalOmni(settings)
     except (OSError, ValueError, KeyError, TypeError) as error:
@@ -43,6 +51,33 @@ def deployment(settings: Settings) -> list[str]:
                 f"- vLLM-Omni Python `{backend.helper}`，部署配置 `{backend.deploy.relative_to(settings.root)}`",
             )
         )
+    api_cfg = settings.values.get("models", {}).get("api", {})
+    api_model = getenv(api_cfg.get("model_env", "OPENAI_COMPAT_MODEL"))
+    api_url = getenv(api_cfg.get("base_url_env", "OPENAI_COMPAT_BASE_URL"))
+    api_key = getenv(api_cfg.get("api_key_env", "OPENAI_COMPAT_API_KEY"))
+    if api_model or api_url or api_key:
+        from urllib.parse import urlparse
+
+        from cjvmt.backends.openai_compat import DEFAULT_BASE_URL
+
+        host = urlparse((api_url or DEFAULT_BASE_URL).strip()).netloc or (api_url or DEFAULT_BASE_URL)
+        key_state = "已配置 API Key" if (api_key and api_key.strip()) else "未配置 API Key"
+        fast_model = (getenv("OPENAI_COMPAT_FAST_MODEL") or "").strip()
+        text_model = (getenv("OPENAI_COMPAT_TEXT_MODEL") or "").strip()
+        vision_model = (getenv("OPENAI_COMPAT_VISION_MODEL") or "").strip()
+        simul_model = (getenv("CJVMT_LIVETRANSLATE_MODEL") or "qwen3.8-livetranslate-flash-realtime").strip()
+        gating = (getenv("CJVMT_VISUAL_GATING") or "1").strip()
+        extras = "".join(
+            part
+            for part in (
+                f"，快译 `{fast_model}`" if fast_model else "",
+                f"，文本编辑 `{text_model}`" if text_model else "",
+                f"，视觉检测 `{vision_model}`" if vision_model else "",
+            )
+        )
+        lines.append(f"- `openai_compat` 模型 `{api_model or '未设置'}`{extras}，端点 `{host}`，{key_state}")
+        if api_key and api_key.strip():
+            lines.append(f"- 同声实时传译 `{simul_model}`（WebSocket 全双工），视觉门控 `CJVMT_VISUAL_GATING={gating}`")
     return lines
 
 

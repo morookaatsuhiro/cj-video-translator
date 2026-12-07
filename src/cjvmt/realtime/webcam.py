@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 from collections.abc import Callable
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -13,12 +14,24 @@ from cjvmt.clip import write_wav
 from cjvmt.config import Settings
 from cjvmt.media import ffmpeg, probe, scale_filter, video_encode
 
+DEFAULT_WEBCAM_MAX_SEC = 900  # 15 minutes for live / simultaneous webcam sessions
+
+
+def webcam_max_seconds(settings: Settings) -> int:
+    raw = os.getenv("CJVMT_WEBCAM_MAX_SEC")
+    if raw and raw.strip():
+        try:
+            return max(30, int(raw.strip()))
+        except ValueError:
+            pass
+    return int(settings.values["demo"].get("webcam_max_sec", DEFAULT_WEBCAM_MAX_SEC))
+
 
 class WebcamInput:
     def __init__(self, settings: Settings, *, record_replay: bool = False):
         self.settings = settings
         self.config = settings.values["realtime"]
-        self.limit = self.config["sr"] * settings.values["demo"]["live_max_sec"]
+        self.limit = self.config["sr"] * webcam_max_seconds(settings)
         self.rate = self.config["sr"]
         self.window = self.config["vad"]["chunk_samples"]
         self.incoming = Queue(maxsize=32)
@@ -192,9 +205,7 @@ class WebcamInput:
                 "-i",
                 str(wav),
                 "-vf",
-                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-r",
-                "25",
+                "fps=25,scale=trunc(iw/2)*2:trunc(ih/2)*2",
                 "-c:v",
                 "libx264",
                 "-pix_fmt",

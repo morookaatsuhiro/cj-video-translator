@@ -200,3 +200,14 @@
 ## 2026-11-27 · 默认上传的空术语表路径
 
 逐句独立复听使用相同的文本相似度和原声评分差门槛。删除术语专用的宽松门槛。原有的 650 毫秒跨句间隔移入 segment.joint_max_gap_ms。旧会话的误听映射可保存在历史清单中，运行时只对最终转写中实际出现的原词提供指定译名。
+
+
+## 2026-12-07 · 发表后本机百炼模式
+
+将上传与回放的默认译制音色设为目标语预设，角色复刻由使用者选择。两种方式都使用百炼 `qwen-audio-3.1-tts-plus`。本机无需下载 Qwen3-TTS 权重。百炼将该型号列为影视配音的质量优先选择。[语音合成选型](https://help.aliyun.com/zh/model-studio/tts-model)
+
+真人声纹参考采用已有的 CAMPPlus 单人标注。可跨相邻短句提取同一人的一段连续原声，时长上限为 12 秒，要求累计至少 5 秒有效语音。云端配音保留目标语韵律。原字幕和精简稿分别留档，精简稿通过目标语、数字、术语和双向语义核对后再试录。[百炼音色复刻](https://help.aliyun.com/zh/model-studio/voice-cloning-user-guide)
+
+## 2026-12-07 · 上传文件改用百炼 Filetrans
+
+上传视频使用 `qwen-audio-3.1-asr-flash-filetrans` 获取转写、字词时间和同一文件内的匿名说话人编号。复刻复用本次文件识别结果；没有本地音色环境时也可选择参考。实时短句接口和课题离线后端仍按各自入口配置。北京地域的合成样片已验证。识别按输入和输出 Token 计费，临时存储地址按平台规则到期。[模型与计费](https://help.aliyun.com/zh/model-studio/qwen-audio-3-1-asr-flash-filetrans) · [临时存储](https://help.aliyun.com/zh/model-studio/get-temporary-file-url)

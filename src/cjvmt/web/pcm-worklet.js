@@ -1,7 +1,8 @@
 class CapturePCM extends AudioWorkletProcessor {
   constructor(options) {
     super();
-    this.buffer = new Int16Array(options.processorOptions.chunk * 8);
+    const mult = options.processorOptions?.multiplier || 8;
+    this.buffer = new Int16Array(options.processorOptions.chunk * mult);
     this.position = 0;
   }
   process(inputs) {

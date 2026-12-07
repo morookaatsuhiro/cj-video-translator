@@ -87,3 +87,7 @@ Agent 遇到必须由你决定或提供的事，就在这里加一条，然后�
 - 2026-11-25 已在对话中批准下载和对照实测。约 4.09 GB 的模型已放在 `/root/autodl-tmp` 数据盘，权重与分词器已核对官方哈希。
 - 对照实测与网页离线入口见 [ASR 实测与选型](asr_quality.md)。 [权重文件](https://huggingface.co/Qwen/Qwen3-ASR-1.7B-hf/tree/main)
 - 结果
+
+### H3c 本机 Qwen3-TTS 模型下载
+
+2026-12-07：按研究者最新要求改为百炼 API。两套本地权重取消下载。

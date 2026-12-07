@@ -179,14 +179,25 @@ class Translator:
             "video_input": {"fps": request.fps, "max_pixels": request.max_pixels},
         }
 
-    def infer(self, request: Request, item_id: str) -> dict:
+    def infer(self, request: Request, item_id: str, *, on_delta=None) -> dict:
         key, prompt_sha256, media, decode, cache = self._cache_entry(request, item_id)
         start = perf_counter()
         cached = cache.is_file()
         if cached:
             result = read_json(cache)
+            if on_delta is not None and result.get("text"):
+                try:
+                    on_delta(result["text"])
+                except Exception:
+                    pass
         else:
-            result = self.backend.generate(request)
+            if on_delta is not None:
+                try:
+                    result = self.backend.generate(request, on_delta=on_delta)
+                except TypeError:
+                    result = self.backend.generate(request)
+            else:
+                result = self.backend.generate(request)
             elapsed = round((perf_counter() - start) * 1000, 3)
             result = {**result, "inference_ms": elapsed}
             write_json(cache, result)
@@ -279,6 +290,7 @@ class Translator:
         media: dict,
         fps: float | None = None,
         extra_note: str = "",
+        on_delta=None,
     ) -> tuple[dict, list[dict]]:
         observation = None
         predictions = []
@@ -324,7 +336,9 @@ class Translator:
             visual_objects=usable_visual,
         )
         prediction = self.infer(
-            Request(system=system, user=user, max_tokens=self.decode["max_new_tokens"]["line"], **common), item_id
+            Request(system=system, user=user, max_tokens=self.decode["max_new_tokens"]["line"], **common),
+            item_id,
+            on_delta=on_delta,
         )
         predictions.append(prediction)
         text = next((line.strip() for line in prediction["text"].splitlines() if line.strip()), "")

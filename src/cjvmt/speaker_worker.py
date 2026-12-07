@@ -193,7 +193,9 @@ def match_face(audio: np.ndarray, tracks: list[list[tuple]], start: int, end: in
         )
         frame = int(np.argmax(mouth))
         x = (boxes[frame][0] + boxes[frame][2]) / 2
-        candidates.append((score, times[frame], "left" if x < 0.38 else "right" if x > 0.62 else "center"))
+        candidates.append(
+            (score, times[frame], "left" if x < 0.38 else "right" if x > 0.62 else "center", boxes[frame])
+        )
     candidates.sort(reverse=True)
     if (
         not candidates
@@ -201,21 +203,21 @@ def match_face(audio: np.ndarray, tracks: list[list[tuple]], start: int, end: in
         or (len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.14)
     ):
         return None
-    score, time_ms, side = candidates[0]
-    return {"side": side, "time_ms": time_ms, "mouth_audio_score": round(score, 3)}
+    score, time_ms, side, box = candidates[0]
+    return {
+        "side": side,
+        "time_ms": time_ms,
+        "mouth_audio_score": round(score, 3),
+        "bbox": [round(float(v), 4) for v in box],
+    }
 
 
-def analyze(data: dict, progress) -> dict:
+def local_speaker_ids(data, lines, audio, speech, progress):
     import onnxruntime
-    import pyworld
-    import soundfile
     import torch
     from torchaudio.compliance.kaldi import fbank
 
     torch.set_num_threads(4)
-    audio, rate = soundfile.read(data["audio"], dtype="float32")
-    if audio.ndim != 1 or rate != RATE:
-        raise ValueError("Speaker analysis expects mono 16 kHz audio")
     options = onnxruntime.SessionOptions()
     options.intra_op_num_threads = 4
     options.inter_op_num_threads = 1
@@ -223,10 +225,8 @@ def analyze(data: dict, progress) -> dict:
         data["embedding_model"], sess_options=options, providers=["CPUExecutionProvider"]
     )
     input_name = session.get_inputs()[0].name
-    speech = data["speech_ms"]
     windows = []
     line_windows = []
-    lines = data["lines"]
     for i, line in enumerate(lines):
         start, end = line["start_ms"], line["end_ms"]
         first = len(windows)
@@ -246,6 +246,27 @@ def analyze(data: dict, progress) -> dict:
         line_windows.append((first, len(windows)))
         progress("正在提取声纹和区分说话人", i + 1, len(lines), "句")
     groups = speaker_groups(windows)
+    return {
+        line["line_id"]: sorted({group for group in groups[first:last] if group is not None})
+        for line, (first, last) in zip(lines, line_windows, strict=True)
+    }
+
+
+def analyze(data: dict, progress) -> dict:
+    import pyworld
+    import soundfile
+
+    audio, rate = soundfile.read(data["audio"], dtype="float32")
+    if audio.ndim != 1 or rate != RATE:
+        raise ValueError("Speaker analysis expects mono 16 kHz audio")
+    lines = data["lines"]
+    speech = data["speech_ms"]
+    cloud_rows = data.get("cloud_labels")
+    ids = (
+        {key: row["speaker_ids"] for key, row in cloud_rows.items()}
+        if cloud_rows is not None
+        else local_speaker_ids(data, lines, audio, speech, progress)
+    )
     tracks = []
     vision_status = "unavailable"
     if data["face_model"] and data["face_detector"] and data["video"]:
@@ -262,12 +283,16 @@ def analyze(data: dict, progress) -> dict:
         except Exception as error:
             print(f"Vision stage unavailable: {type(error).__name__}: {error}", file=sys.stderr)
     result = {}
-    for i, (line, (first, last)) in enumerate(zip(lines, line_windows, strict=True)):
+    for i, line in enumerate(lines):
         start, end = line["start_ms"], line["end_ms"]
-        speakers = sorted({group for group in groups[first:last] if group is not None})
+        speakers = ids[line["line_id"]]
         row = {"speaker_ids": speakers, "start_ms": start, "end_ms": end}
         if len(speakers) == 1:
-            duration = sum(max(0, min(end, stop) - max(start, begin)) for begin, stop in speech)
+            duration = (
+                cloud_rows[line["line_id"]].get("speech_ms", 0)
+                if cloud_rows is not None
+                else sum(max(0, min(end, stop) - max(start, begin)) for begin, stop in speech)
+            )
             if duration >= 550:
                 row["speech_ms"] = duration
             samples = np.ascontiguousarray(audio[start * 16 : end * 16], dtype=np.float64)
@@ -280,7 +305,28 @@ def analyze(data: dict, progress) -> dict:
                 row["face"] = face
         result[line["line_id"]] = row
         progress("正在测量每句原声的语调与语速", i + 1, len(lines), "句")
-    return {"lines": result, "vision_status": vision_status, "voice_cluster_distance": VOICE_CLUSTER_DISTANCE}
+    face_timeline: list[dict] = []
+    if tracks:
+        by_bucket: dict[int, list[dict]] = {}
+        for tid, track in enumerate(tracks, start=1):
+            for ms, mouth, box in track:
+                bucket = (int(ms) // 250) * 250
+                entry = by_bucket.setdefault(bucket, [])
+                if all(item["id"] != tid for item in entry):
+                    entry.append(
+                        {
+                            "id": tid,
+                            "bbox": [round(float(v), 4) for v in box],
+                            "mouth_ratio": round(float(mouth), 3),
+                        }
+                    )
+        face_timeline = [{"t_ms": ts, "faces": faces} for ts, faces in sorted(by_bucket.items())]
+    return {
+        "lines": result,
+        "vision_status": vision_status,
+        **({"voice_cluster_distance": VOICE_CLUSTER_DISTANCE} if cloud_rows is None else {}),
+        "face_timeline": face_timeline,
+    }
 
 
 def main(request: Path, output: Path) -> None:

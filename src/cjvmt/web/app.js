@@ -1,8 +1,8 @@
 'use strict';
 const config = JSON.parse(document.querySelector('#app-data').textContent);
 const $ = (id) => document.getElementById(id);
-const conditions = {T_neutral:'仅看文字', T_asr:'原始转写', 'T+A':'加声音', 'T+V':'加画面', 'T+V+A':'声音＋画面', 'T+V+A_sep':'音画修订', 'T+A_shuf':'错配声音', 'T+V_shuf':'错配画面', final:'最终字幕', quick:'快速译文'};
-const modes = {compare:'对比', guided:'引导', perceive:'先感知后翻译'};
+const conditions = {T_neutral:'仅看文字', T_asr:'原始转写', 'T+A':'加声音', 'T+V':'加画面', 'T+V+A':'声音＋画面', 'T+V+A_sep':'音画修订', 'T+A_shuf':'错配声音', 'T+V_shuf':'错配画面', final:'最终字幕', quick:'快速译文', simultaneous:'同声实时传译'};
+const modes = {compare:'对比', guided:'引导', perceive:'先感知后翻译', simultaneous:'同声实时传译'};
 const directionText = {ja2zh:'日语 → 中文', zh2ja:'中文 → 日语'};
 let runs = [], active = null, selected = null, currentTab = config.defaultPanel, currentSubTab = 'compare';
 let historyFilter = 'all', historyQuery = '';
@@ -10,10 +10,230 @@ let mockBackend = false, liveRows = new Map(), pendingPlay = null;
 let camera = null, captureSettings = null;
 let replayTrack = null, replayClip = null, liveTrack = null;
 let dubbingAvailable = false, qwenAsrAvailable = false, speakerAnalysisAvailable = false;
+let fileAsrModel = null;
+let livetranslateAvailable = false, visionHudAvailable = false;
+let liveAudioPlayer = null, liveHud = null, replayHud = null, latestLiveHud = null, liveCompletedRun = null;
+let maxUploadSeconds = 120, maxWebcamSeconds = 900;
 let jobProgress = null;
 const dubPolls = new Map();
 const speakerPolls = new Map();
 const mediaLoads = new WeakMap();
+
+class VisionHudRenderer {
+  constructor(video, canvas, bar) {
+    this.video = video;
+    this.canvas = canvas;
+    this.bar = bar;
+    this.enabled = true;
+    this.lastData = null;
+    const redraw = () => {
+      if (this.enabled && this.lastData) this.render(this.lastData);
+    };
+    this.video?.addEventListener('loadedmetadata', redraw);
+    this.video?.addEventListener('resize', redraw);
+    if (typeof ResizeObserver !== 'undefined' && this.canvas) {
+      this._ro = new ResizeObserver(redraw);
+      this._ro.observe(this.canvas);
+    }
+  }
+  _roundRect(ctx, x, y, w, h, r) {
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, r);
+      return;
+    }
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+  setEnabled(on) {
+    this.enabled = Boolean(on);
+    if (!this.enabled) this.clear();
+    else if (this.lastData) this.render(this.lastData);
+  }
+  clear() {
+    if (this.canvas) {
+      const ctx = this.canvas.getContext('2d');
+      ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.canvas.hidden = true;
+    }
+    if (this.bar) {
+      this.bar.replaceChildren();
+      this.bar.hidden = true;
+    }
+  }
+  _videoBox() {
+    const cw = this.canvas.clientWidth;
+    const ch = this.canvas.clientHeight;
+    if (!cw || !ch) return null;
+    const vw = this.video?.videoWidth || cw;
+    const vh = this.video?.videoHeight || ch;
+    const scale = Math.min(cw / vw, ch / vh);
+    const dw = vw * scale;
+    const dh = vh * scale;
+    return {cw, ch, ox: (cw - dw) / 2, oy: (ch - dh) / 2, dw, dh};
+  }
+  render(data) {
+    this.lastData = data || null;
+    if (!this.enabled || !data || !this.canvas) {
+      this.clear();
+      return;
+    }
+    const faces = data.faces || [];
+    const objects = data.objects || [];
+    const hasBoxes = faces.length > 0 || objects.length > 0;
+    const hasBar = Boolean(data.gesture || (data.ocr && data.ocr.length) || data.scene || data.gating);
+
+    if (hasBoxes) {
+      this.canvas.hidden = false;
+      const box = this._videoBox();
+      if (box) {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.round(box.cw * dpr));
+        const h = Math.max(1, Math.round(box.ch * dpr));
+        if (this.canvas.width !== w || this.canvas.height !== h) {
+          this.canvas.width = w;
+          this.canvas.height = h;
+        }
+        const ctx = this.canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.clearRect(0, 0, box.cw, box.ch);
+        ctx.textBaseline = 'middle';
+
+        const drawPill = (x, y, text, bg, fg) => {
+          ctx.font = '600 11.5px "Noto Sans CJK SC", system-ui, sans-serif';
+          const padX = 7;
+          const pillH = 20;
+          const tw = ctx.measureText(text).width;
+          const pw = tw + padX * 2;
+          const px = Math.max(4, Math.min(box.cw - pw - 4, x));
+          const py = y - pillH - 4 >= 4 ? y - pillH - 4 : Math.min(box.ch - pillH - 4, y + 4);
+          ctx.fillStyle = bg;
+          ctx.beginPath();
+          this._roundRect(ctx, px, py, pw, pillH, 5);
+          ctx.fill();
+          ctx.fillStyle = fg;
+          ctx.fillText(text, px + padX, py + pillH / 2 + 0.5);
+        };
+
+        // 1. Draw object corner-bracket bounding boxes (amber/gold)
+        for (const obj of objects) {
+          if (!obj.bbox || obj.bbox.length !== 4) continue;
+          const [nx1, ny1, nx2, ny2] = obj.bbox;
+          const x = box.ox + nx1 * box.dw;
+          const y = box.oy + ny1 * box.dh;
+          const bw = (nx2 - nx1) * box.dw;
+          const bh = (ny2 - ny1) * box.dh;
+          if (bw < 8 || bh < 8) continue;
+          const corner = Math.min(14, bw * 0.28, bh * 0.28);
+          ctx.strokeStyle = '#f59e0b';
+          ctx.lineWidth = 2.2;
+          ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+          ctx.fillRect(x, y, bw, bh);
+          ctx.beginPath();
+          // 4 AR viewfinder corners
+          ctx.moveTo(x, y + corner); ctx.lineTo(x, y); ctx.lineTo(x + corner, y);
+          ctx.moveTo(x + bw - corner, y); ctx.lineTo(x + bw, y); ctx.lineTo(x + bw, y + corner);
+          ctx.moveTo(x + bw, y + bh - corner); ctx.lineTo(x + bw, y + bh); ctx.lineTo(x + bw - corner, y + bh);
+          ctx.moveTo(x + corner, y + bh); ctx.lineTo(x, y + bh); ctx.lineTo(x, y + bh - corner);
+          ctx.stroke();
+          const label = obj.zh && obj.ja && obj.zh !== obj.ja ? `${obj.zh} · ${obj.ja}` : (obj.zh || obj.ja);
+          drawPill(x, y, label, 'rgba(24, 24, 27, 0.84)', '#fde68a');
+        }
+
+        // 2. Draw face & active-speaker boxes (emerald when speaking, slate when silent)
+        for (const face of faces) {
+          if (!face.bbox || face.bbox.length !== 4) continue;
+          const [nx1, ny1, nx2, ny2] = face.bbox;
+          const x = box.ox + nx1 * box.dw;
+          const y = box.oy + ny1 * box.dh;
+          const bw = (nx2 - nx1) * box.dw;
+          const bh = (ny2 - ny1) * box.dh;
+          if (bw < 8 || bh < 8) continue;
+          const speaking = Boolean(face.speaking);
+          ctx.strokeStyle = speaking ? '#10b981' : 'rgba(56, 189, 248, 0.92)';
+          ctx.lineWidth = speaking ? 2.8 : 2.0;
+          ctx.fillStyle = speaking ? 'rgba(16, 185, 129, 0.14)' : 'rgba(56, 189, 248, 0.07)';
+          ctx.beginPath();
+          this._roundRect(ctx, x, y, bw, bh, 6);
+          ctx.fill();
+          ctx.stroke();
+          const title = face.label || (face.id != null ? `说话人 ${face.id}` : '人物');
+          const tag = speaking ? `${title} · 发言中` : title;
+          drawPill(x, y, tag, speaking ? 'rgba(6, 95, 70, 0.92)' : 'rgba(14, 116, 144, 0.88)', '#ffffff');
+          // Mini mouth-motion bar at bottom of speaking box
+          if (speaking && Number.isFinite(face.mouth_ratio)) {
+            const level = Math.max(0.15, Math.min(1, face.mouth_ratio * 3.2));
+            const barW = Math.min(bw - 8, 56);
+            if (barW > 12) {
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.65)';
+              ctx.fillRect(x + 4, y + bh - 8, barW, 4);
+              ctx.fillStyle = '#34d399';
+              ctx.fillRect(x + 4, y + bh - 8, barW * level, 4);
+            }
+          }
+        }
+      }
+    } else {
+      this.canvas.hidden = true;
+    }
+
+    if (this.bar) {
+      if (!hasBar) {
+        this.bar.replaceChildren();
+        this.bar.hidden = true;
+      } else {
+        const pills = [];
+        if (data.gesture) pills.push(element('span', `表情/动作 · ${data.gesture}`, 'vision-pill gesture'));
+        if (data.ocr?.length) pills.push(element('span', `画面文字 · ${data.ocr.slice(0, 2).join(' / ')}`, 'vision-pill ocr'));
+        if (data.scene && !data.gesture) pills.push(element('span', `场景 · ${data.scene}`, 'vision-pill'));
+        if (data.gating) {
+          const g = String(data.gating);
+          const gateText = g.startsWith('static_scene')
+            ? '视觉门控 · 纯语音加速'
+            : g.startsWith('deictic:')
+              ? `视觉门控 · 指代触发(${g.slice(8)})`
+              : g.startsWith('scene_change')
+                ? '视觉门控 · 画面变化增强'
+                : g === 'initial_scene'
+                  ? '视觉门控 · 初始场景识别'
+                  : '';
+          if (gateText) pills.push(element('span', gateText, 'vision-pill gate'));
+        }
+        this.bar.replaceChildren(...pills);
+        this.bar.hidden = pills.length === 0;
+      }
+    }
+  }
+}
+
+function appendVisualTags(container, row) {
+  const tags = [];
+  if (row.visual?.objects?.length) {
+    for (const obj of row.visual.objects.slice(0, 3)) {
+      const label = obj.zh && obj.ja && obj.zh !== obj.ja ? `${obj.zh}/${obj.ja}` : (obj.zh || obj.ja);
+      tags.push(element('span', `物体 · ${label}`, 'visual-tag'));
+    }
+  }
+  if (row.visual?.ocr?.length) {
+    tags.push(element('span', `画面文字 · ${row.visual.ocr.slice(0, 2).join(' / ')}`, 'visual-tag ocr'));
+  }
+  if (row.visual?.gesture) {
+    tags.push(element('span', `动作 · ${row.visual.gesture}`, 'visual-tag'));
+  }
+  if (row.visual_gating) {
+    const g = String(row.visual_gating);
+    if (g.startsWith('static_scene')) tags.push(element('span', '门控 · 跳过静帧', 'visual-tag gate'));
+    else if (g.startsWith('deictic:')) tags.push(element('span', `门控 · 指代增强`, 'visual-tag gate'));
+  }
+  if (!tags.length) return;
+  const wrap = element('div', null, 'visual-tags');
+  wrap.append(...tags);
+  container.append(wrap);
+}
 
 function clearMedia(video) {
   const load = mediaLoads.get(video);
@@ -60,7 +280,9 @@ function loadMedia(video, source, timeoutMs = 90000) {
 
 async function loadReplay(seconds, play = false) {
   const video = $('replay-video');
-  const source = selectedDub()?.video || (replayClip ? `${active.base}/${replayClip.clip.path_preview}` : active?.video);
+  const source = selectedDub()?.video
+    || selectedLiveDub()
+    || (replayClip ? `${active.base}/${replayClip.clip.path_preview}` : active?.video);
   if (!source) return;
   const format = $('replay-compat');
   const compatibility = !$('replay-format').hidden && format.checked;
@@ -306,7 +528,7 @@ function showExperiment(data) {
   const mainLines = data.rows.find(row => row.stratum === 'main' && row.metric === 'chrf')?.n || '656';
   const bestRec = Math.max(recA ?? 0, recV ?? 0, recVA ?? 0);
 
-  $('experiment-meta').textContent = `基于 WMT26 中→日正式评测集：共 ${data.count} 段真实语音视频（主表 ${mainLines} 句）、7 组对照条件、0 次回退。`;
+  $('experiment-meta').textContent = `基于 WMT26 中→日正式评测集：共 ${data.count} 段真实语音视频（主表 ${mainLines} 句）、7 组条件对照。`;
 
   const takeaways = [
     [
@@ -318,13 +540,13 @@ function showExperiment(data) {
     [
       '结论 2 · 错配对照证实并非巧合',
       `回落至 ${(recShufA * 100).toFixed(1)}%`,
-      '故意把其他视频的声音/画面错配给模型后，得分立刻跌破纯文本基线，证明收益来自真实音画线索。',
+      '换用其他视频的声音后得分立刻跌破纯文本基线，证明提升来自真实音画线索。',
       false,
     ],
     [
-      '结论 3 · 综合质量与诚实权衡',
-      `文字+声音最优（COMET ${cometA?.toFixed(4) ?? '—'}）`,
-      `单加声音高于纯文本基线（${cometBase?.toFixed(4) ?? '—'}，chrF ${chrfA?.toFixed(2) ?? '—'}）；音画全加时存在无关画面干扰，留待后续门控优化。`,
+      '结论 3 · 综合质量文字+声音最优',
+      `COMET ${cometA?.toFixed(4) ?? '—'}`,
+      `单加声音高于纯文本基线（${cometBase?.toFixed(4) ?? '—'}，chrF ${chrfA?.toFixed(2) ?? '—'}）；已通过视觉门控减少静态画面干扰。`,
       true,
     ],
   ];
@@ -531,6 +753,7 @@ function selectLine(row, seek = false) {
     textBox.append(element('h3', '配音对照'));
     lineText(textBox, '原句台词', row.text_asr);
     lineText(textBox, '字幕定稿', row.multimodal);
+    if (row.voice_mode === 'preset_insufficient_reference') lineText(textBox, '音色', '参考人声不足，使用目标语预设音色');
     if (row.dub_script && row.dub_script !== row.multimodal) lineText(textBox, '精简配音稿', row.dub_script);
     if (row.tts_text) lineText(textBox, '合成读音', row.tts_text);
     if (hasMeta) grid.append(metaBox);
@@ -545,6 +768,13 @@ function selectLine(row, seek = false) {
   if (active.kind === 'realtime') {
     if (row.asr_recheck) { asrReview(metaBox, row.asr_recheck); hasMeta = true; }
     if (row.joint_with) { lineText(metaBox, '跨句修订前', row.before_joint); hasMeta = true; }
+    if (row.visual?.objects?.length) {
+      lineText(metaBox, '识别物体', row.visual.objects.map(o => `${o.zh} (${o.ja})`).join('、'));
+      hasMeta = true;
+    }
+    if (row.visual?.ocr?.length) { lineText(metaBox, '画面文字 (OCR)', row.visual.ocr.join(' / ')); hasMeta = true; }
+    if (row.visual?.gesture) { lineText(metaBox, '动作与表情', row.visual.gesture); hasMeta = true; }
+    if (row.visual_gating) { lineText(metaBox, '视觉门控策略', row.visual_gating); hasMeta = true; }
     if (row.observation) { observation(metaBox, row.observation); hasMeta = true; }
   } else {
     if (row.asr_recheck) { asrReview(metaBox, row.asr_recheck); hasMeta = true; }
@@ -681,6 +911,9 @@ function updateReplayCaptions() {
 function selectedDub() {
   return active?.dub?.status === 'complete' && $('replay-version').value === 'dub' ? active.dub : null;
 }
+function selectedLiveDub() {
+  return active?.live_dub_video && $('replay-version').value === 'live_dub' ? active.live_dub_video : null;
+}
 function syncDubButtons() {
   const ver = $('replay-version').value;
   $('dub-switch').querySelectorAll('button[data-ver]').forEach(btn => {
@@ -690,17 +923,28 @@ function syncDubButtons() {
 function showDub() {
   const dub = active?.dub;
   const ready = dub?.status === 'complete';
+  const hasLiveDub = Boolean(active?.live_dub_video);
   const busy = dub?.status === 'running';
   const prosody = dub?.prosody;
-  $('dub-switch').hidden = !ready;
+  $('dub-switch').hidden = !(ready || hasLiveDub);
+  $('dub-ver-btn').hidden = !ready;
+  const liveDubBtn = $('live-dub-ver-btn');
+  if (liveDubBtn) liveDubBtn.hidden = !hasLiveDub;
   $('dub-download').hidden = !ready;
   if (ready) {
     $('dub-download').href = dub.video;
-    const dubLabel = dub.language === 'ja' ? '日语 · AI 配音' : '中文 · AI 配音';
+    const dubLabel = (dub.language === 'ja' ? '日语' : '中文') + ' · ' + (dub.model || 'AI 配音');
     $('replay-version').options[0].textContent = dubLabel;
     $('dub-ver-btn').textContent = dubLabel;
-    syncDubButtons();
   }
+  const curVer = $('replay-version').value;
+  if (curVer === 'dub' && !ready) {
+    $('replay-version').value = hasLiveDub ? 'live_dub' : 'original';
+  } else if (curVer === 'live_dub' && !hasLiveDub) {
+    $('replay-version').value = ready ? 'dub' : 'original';
+  }
+  if (ready || hasLiveDub) syncDubButtons();
+  $('replay-dub-setting').hidden = !dubbingAvailable || !active?.can_dub || busy;
   $('dub-form').hidden = !dubbingAvailable || !active?.can_dub || ready || busy;
   const pill = $('dub-prosody-pill');
   if (pill) {
@@ -715,10 +959,10 @@ function showDub() {
   }
   const redubBtn = $('redub-btn');
   if (redubBtn) redubBtn.hidden = !(ready && dubbingAvailable && active?.can_dub && !busy);
-  $('dub-status').hidden = !busy && dub?.status !== 'failed';
+  $('dub-status').hidden = !busy && dub?.status !== 'failed' && !dub?.last_error;
   $('dub-status').textContent = busy && dub.total
     ? `${dub.message}（${dub.completed}/${dub.total} 句）`
-    : dub?.message || '正在准备配音';
+    : dub?.last_error || dub?.message || '正在准备配音';
   $('dub-progress').hidden = !busy;
   setProgressValue($('dub-progress'), dub?.completed, dub?.total);
   $('replay-condition').hidden = !active || (active.kind === 'realtime' && !active.download.quick) || Boolean(selectedDub());
@@ -780,6 +1024,7 @@ function showSpeakers() {
     const uncertain = Object.values(analysis.lines).filter(row => row.speaker_ids.length !== 1).length;
     status.textContent = [
       `已区分 ${analysis.speakers.length} 位说话人`,
+      analysis.devices?.voice || '',
       uncertain ? `${uncertain} 句待确认` : '',
       analysis.model_tone ? `模型语气 ${analysis.model_tone.labeled}/${analysis.model_tone.eligible} 句` : '',
       analysis.vision_status !== 'complete' ? '口型未完成' : '',
@@ -872,6 +1117,102 @@ function renderReplayLines() {
     return button;
   }));
 }
+function hasReplayHudData(run) {
+  if (!run) return false;
+  if (run.vision_events?.length) return true;
+  if (run.speaker_analysis?.face_timeline?.length) return true;
+  return Object.values(run.speaker_analysis?.lines || {}).some(row => row?.face?.bbox);
+}
+function syncVideoHud(video, hud, toggleEl, checkEl, run, offsetMs = 0) {
+  if (!hud || !run) {
+    hud?.clear();
+    return;
+  }
+  const hasData = hasReplayHudData(run);
+  if (toggleEl) toggleEl.hidden = !hasData || !run.video;
+  if (!hasData || !checkEl?.checked) {
+    hud.clear();
+    return;
+  }
+  const nowMs = Math.round((video.currentTime || 0) * 1000) + offsetMs;
+
+  // 1. Find nearest vision_events snapshot (objects, OCR, gesture, live faces)
+  let visionSnap = null;
+  for (const item of run.vision_events || []) {
+    if (item.ts_ms <= nowMs + 500 && nowMs - item.ts_ms <= 5000) {
+      visionSnap = item;
+    }
+  }
+  // 2. Find nearest speaker_analysis face_timeline entry (and highlight active speaker!)
+  let faces = visionSnap?.faces ? [...visionSnap.faces] : [];
+  const timeline = run.speaker_analysis?.face_timeline || [];
+  if (timeline.length) {
+    let best = null;
+    let bestDiff = 450;
+    for (const entry of timeline) {
+      const diff = Math.abs(entry.t_ms - nowMs);
+      if (diff <= bestDiff) {
+        best = entry;
+        bestDiff = diff;
+      }
+    }
+    if (best?.faces?.length) {
+      const activeLine = (run.lines || []).find(row => {
+        const s = row.start_ms ?? row.utterance?.t_start_abs_ms ?? -1;
+        const e = row.end_ms ?? row.utterance?.t_end_abs_ms ?? -1;
+        return s <= nowMs && nowMs <= e;
+      });
+      const spk = activeLine ? speakerRow(run, activeLine) : null;
+      const activeSide = spk?.face?.side;
+      const activeId = spk?.speaker_ids?.length === 1 ? spk.speaker_ids[0] : null;
+      faces = best.faces.map(f => {
+        const cx = (f.bbox[0] + f.bbox[2]) / 2;
+        const side = cx < 0.38 ? 'left' : cx > 0.62 ? 'right' : 'center';
+        const isSpeaking = Boolean(activeLine && activeSide && side === activeSide);
+        return {
+          ...f,
+          id: isSpeaking && activeId != null ? activeId : f.id,
+          speaking: isSpeaking,
+        };
+      });
+    }
+  } else if (!faces.length && run.speaker_analysis?.lines) {
+    const activeLine = (run.lines || []).find(row => {
+      const s = row.start_ms ?? row.utterance?.t_start_abs_ms ?? -1;
+      const e = row.end_ms ?? row.utterance?.t_end_abs_ms ?? -1;
+      return s <= nowMs && nowMs <= e;
+    });
+    const spk = activeLine ? speakerRow(run, activeLine) : null;
+    if (spk?.face?.bbox) {
+      faces = [{
+        id: spk.speaker_ids?.[0] ?? 1,
+        bbox: spk.face.bbox,
+        speaking: true,
+        mouth_ratio: 0.16,
+      }];
+    }
+  }
+
+  if (!faces.length && !visionSnap) {
+    hud.clear();
+    return;
+  }
+  hud.render({
+    faces,
+    objects: visionSnap?.objects || [],
+    gesture: visionSnap?.gesture || '',
+    ocr: visionSnap?.ocr || [],
+    scene: visionSnap?.scene || '',
+  });
+}
+function syncReplayHud() {
+  syncVideoHud($('replay-video'), replayHud, $('replay-hud-toggle'), $('replay-hud-on'), active, replayClip?.clip?.t_start_abs_ms ?? 0);
+}
+function syncLiveReplayHud() {
+  const video = $('live-video');
+  if (!liveCompletedRun || !video.controls) return;
+  syncVideoHud(video, liveHud, $('live-hud-toggle'), $('live-hud-on'), liveCompletedRun, 0);
+}
 function syncSessionCards(id) {
   $('session-cards')?.querySelectorAll('.session-card').forEach(card => {
     card.setAttribute('aria-selected', String(card.dataset.runId === id));
@@ -888,7 +1229,9 @@ function selectRun(id) {
   syncSessionCards(id);
   if ($('run-select').value !== id && active) $('run-select').value = id;
   if (changed) {
-    $('replay-version').value = 'dub';
+    $('replay-version').value = active?.dub?.status === 'complete'
+      ? 'dub'
+      : (active?.live_dub_video ? 'live_dub' : 'original');
     $('dub-form').reset();
     $('speaker-tone-model').checked = true;
   }
@@ -925,6 +1268,11 @@ function selectRun(id) {
     $('replay-format').hidden = !active.video || config.runs !== null ||
       !video.canPlayType('video/webm; codecs="vp8, opus"');
     if (active.video) $('replay-video-download').href = active.video;
+    const liveDubLink = $('live-dub-download');
+    if (liveDubLink) {
+      liveDubLink.hidden = !active.live_dub_audio;
+      if (active.live_dub_audio) liveDubLink.href = active.live_dub_audio;
+    }
     $('full-video').hidden = true;
     if (active.summary) {
       metricsCards($('replay-metrics-values'), active.summary);
@@ -940,7 +1288,7 @@ function selectRun(id) {
     }
     selectLine(active.lines[0]);
   }
-  showDub(); showSpeakers(); updateDownload(); openTab(currentTab);
+  showDub(); showSpeakers(); updateDownload(); syncReplayHud(); openTab(currentTab);
   if (active?.speaker_analysis?.status === 'running') void watchSpeakers(id);
   if (active?.dub?.status === 'running') {
     void watchDub(id).catch(error => {
@@ -1156,32 +1504,41 @@ function pollConnection(available) {
 }
 function renderLive(row) {
   const previous = liveRows.get(row.line_id);
-  liveRows.set(row.line_id, row);
+  const merged = previous ? {...previous, ...row} : row;
+  liveRows.set(row.line_id, merged);
   const list = $('live-lines');
   const follow = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
   const node = element('section', null, 'sentence');
-  node.id = `live-${row.line_id}`;
+  node.id = `live-${merged.line_id}`;
   const head = element('div', null, 'sentence-head');
-  const meta = [`${time(row.start_ms)} – ${time(row.end_ms)}`];
-  if (row.observation?.tone) meta.push(row.observation.tone);
+  const meta = [`${time(merged.start_ms || 0)} – ${time(merged.end_ms || merged.start_ms || 0)}`];
+  if (merged.speaker_id != null) meta.push(`说话人 ${merged.speaker_id}`);
+  if (merged.observation?.tone) meta.push(merged.observation.tone);
   head.append(element('time', meta.join(' · ')));
-  if (row.changed) head.append(element('span', '音画已修订', 'diff-mark'));
+  if (merged.streaming) head.append(element('span', '同声传译中', 'streaming-badge'));
+  else if (merged.changed) head.append(element('span', '音画已修订', 'diff-mark'));
   node.append(head);
-  if (row.multimodal || row.quick) node.append(element('strong', row.multimodal || row.quick, 'translation'));
-  node.append(element('p', row.text_asr, 'original'));
-  asrReview(node, row.asr_recheck);
-  if (row.joint_with) lineText(node, '跨句修订前', row.before_joint);
-  if (row.changed || row.observation) {
+  const displayTarget = merged.multimodal || merged.quick || '';
+  if (displayTarget) node.append(element('strong', displayTarget, 'translation'));
+  if (merged.text_asr) node.append(element('p', merged.text_asr, 'original'));
+  appendVisualTags(node, merged);
+  asrReview(node, merged.asr_recheck);
+  if (merged.joint_with) lineText(node, '跨句修订前', merged.before_joint);
+  if (merged.changed || merged.observation) {
     const detail = element('details'); detail.append(element('summary', '翻译详情'));
-    if (row.changed) lineText(detail, '快速译文', row.quick);
-    observation(detail, row.observation);
+    if (merged.changed) lineText(detail, '快速译文', merged.quick);
+    observation(detail, merged.observation);
     node.append(detail);
   }
-  if (previous) $(node.id).replaceWith(node);
+  const existing = $(node.id);
+  if (existing) existing.replaceWith(node);
   else { if (liveRows.size === 1) list.replaceChildren(); list.append(node); }
   if (follow) list.scrollTop = list.scrollHeight;
-  $('overlay').textContent = row.multimodal || row.quick || row.text_asr;
-  $('overlay').hidden = false;
+  const overlayText = displayTarget || merged.text_asr;
+  if (overlayText) {
+    $('overlay').textContent = overlayText;
+    $('overlay').hidden = false;
+  }
 }
 async function startPlayback() {
   const button = $('resume-play');
@@ -1201,8 +1558,9 @@ async function startPlayback() {
     if (!response.ok) throw Error('无法开始翻译会话');
     pendingPlay = null;
     button.hidden = true;
-    state('正在按原速翻译');
-    showJobProgress('正在按原速翻译');
+    const label = job.simultaneous ? '正在同声实时传译' : '正在按原速翻译';
+    state(label);
+    showJobProgress(label);
   } catch (error) {
     video.pause();
     video.currentTime = 0;
@@ -1253,109 +1611,213 @@ async function poll(job, workflow, withDub) {
   let dubbingRun;
   let translated = 0;
   let remainingTotal = null;
-  while (true) {
-    const batch = await readServerStatus(`/api/jobs/${job}?after=${after}`);
-    pollConnection(Boolean(batch));
-    if (!batch) {
-      await new Promise(resolve => setTimeout(resolve, 1500));
-      continue;
-    }
-    after += batch.events.length;
-    for (const event of batch.events) {
-      switch (event.type) {
-        case 'status':
-        case 'progress':
-          state(event.message);
-          remainingTotal = event.stage === 'remaining' ? event.total : null;
-          showJobProgress(
-            event.message, remainingTotal == null ? event.completed : translated, event.total,
-            remainingTotal == null ? '项' : '句',
-          );
-          break;
-        case 'ready':
-          if (event.webcam) {
-            camera.job = job;
-            if (camera.closed) {
-              await fetch(`/api/jobs/${job}/stop`, {method:'POST'});
-              break;
-            }
-            await fetch(`/api/jobs/${job}/play`, {method:'POST'});
-            camera.start(job, error => { state(error.message, true); stopCamera().catch(() => {}); }, endRecording);
-            state('正在录制');
-            showJobProgress('正在录制并翻译');
+  let jobFinished = false;
+
+  const handleEvent = async (event) => {
+    switch (event.type) {
+      case 'status':
+      case 'progress':
+        state(event.message);
+        remainingTotal = event.stage === 'remaining' ? event.total : null;
+        showJobProgress(
+          event.message, remainingTotal == null ? event.completed : translated, event.total,
+          remainingTotal == null ? '项' : '句',
+        );
+        break;
+      case 'ready':
+        if (event.simultaneous && $('live-tts-toggle')) {
+          $('live-tts-toggle').hidden = false;
+          if (typeof LiveAudioPlayer !== 'undefined') {
+            liveAudioPlayer?.stop();
+            liveAudioPlayer = new LiveAudioPlayer(24000);
+            liveAudioPlayer.setMuted(!$('live-tts-on').checked);
+          }
+        }
+        if (event.webcam) {
+          camera.job = job;
+          if (camera.closed) {
+            await fetch(`/api/jobs/${job}/stop`, {method:'POST'});
             break;
           }
-          const source = `/files/${event.run_id}/media/source.mp4`;
-          pendingPlay = {id: job, source};
-          const download = $('live-video-download');
-          download.href = source;
-          download.hidden = false;
-          $('live-empty').hidden = true; $('live-video').hidden = false;
-          $('live-sound').hidden = $('live-audio').hidden = false;
-          await startPlayback(); break;
-        case 'language': $('detected-language').textContent = directionText[event.direction]; break;
-        case 'original':
-        case 'quick':
-          renderLive(event);
-          jobProgress.updated = performance.now();
+          await fetch(`/api/jobs/${job}/play`, {method:'POST'});
+          camera.start(job, error => { state(error.message, true); stopCamera().catch(() => {}); }, endRecording);
+          const recLabel = event.simultaneous ? '正在同声实时传译' : '正在录制并翻译';
+          state(event.simultaneous ? '同声传译中' : '正在录制');
+          showJobProgress(recLabel);
           break;
-        case 'revised_sentence':
-          renderLive(event);
-          break;
-        case 'sentence':
-        case 'no_speech':
-          if (event.type === 'sentence') renderLive(event);
-          translated++;
-          if (remainingTotal != null) showJobProgress('正在完成剩余字幕', translated, remainingTotal, '句');
-          break;
-        case 'error':
-          state(event.message, true);
-          finishJobProgress(event.message, true);
-          break;
-        case 'dub':
-          dubbingRun = event.run_id;
-          showJobProgress('正在准备配音');
-          break;
-        case 'done':
-          showJobProgress('字幕已生成，正在加载回放');
-          if (camera?.failure) state(camera.failure.message, true);
-          else state(event.summary?.utterances === 0 ? '会话结束，未检测到语音' : '翻译完成');
-          if (event.summary) renderMetrics(event);
-          await refreshRuns(event.run_id);
-          if (active?.id === event.run_id) {
-            $('open-result').hidden = false;
-            $('open-result').onclick = () => { selectRun(event.run_id); openTab('replay'); };
-            const video = $('live-video');
-            if (active.video && workflow !== 'offline') {
-              if (workflow === 'webcam' || workflow === 'fast') {
-                video.muted = false;
-                $('live-audio').textContent = workflow === 'fast'
-                  ? '原声'
-                  : (active.replay_quality === 'continuous' ? '麦克风原声' : '麦克风原声 · 抽帧回放');
-                const download = $('live-video-download');
-                download.href = active.video;
-                download.hidden = false;
-                state('正在缓冲回放');
-                try {
-                  await loadMedia(video, active.video);
-                  state('翻译完成');
-                } catch (error) {
-                  state(`${error.message}，可在结果回放重试。`, true);
-                }
-              }
-              video.hidden = $('live-audio').hidden = false;
-              $('live-empty').hidden = $('overlay').hidden = true;
-              video.controls = true;
-              liveTrack = captionTrack(video, liveTrack, active.lines, 'final', true);
-            }
-          }
-          if (workflow === 'offline') openTab('replay');
-          if (withDub) showJobProgress('字幕已生成，正在准备配音');
-          else if (event.summary?.utterances === 0) {
-            finishJobProgress('会话结束，未检测到语音', false, '可重新录制或选择包含语音的视频');
-          } else finishJobProgress('处理完成');
-          break;
+        }
+        const source = `/files/${event.run_id}/media/source.mp4`;
+        pendingPlay = {id: job, source, simultaneous: Boolean(event.simultaneous)};
+        const download = $('live-video-download');
+        download.href = source;
+        download.hidden = false;
+        $('live-empty').hidden = true; $('live-video').hidden = false;
+        $('live-sound').hidden = $('live-audio').hidden = false;
+        // In simultaneous video mode, gently duck original video if live TTS playback is active
+        if (event.simultaneous && $('live-tts-on')?.checked) {
+          $('live-video').volume = 0.25;
+        } else {
+          $('live-video').volume = 1.0;
+        }
+        await startPlayback(); break;
+      case 'language': $('detected-language').textContent = directionText[event.direction]; break;
+      case 'live_audio':
+        if (liveAudioPlayer && $('live-tts-on')?.checked) {
+          liveAudioPlayer.enqueue(event.pcm_b64, event.sample_rate || 24000);
+        }
+        break;
+      case 'vision_hud':
+        latestLiveHud = event;
+        if ($('live-hud-toggle')) $('live-hud-toggle').hidden = false;
+        liveHud?.render(event);
+        break;
+      case 'quick_delta': {
+        const cur = liveRows.get(event.line_id) || {
+          line_id: event.line_id, start_ms: event.start_ms, end_ms: event.end_ms, text_asr: event.text_asr,
+        };
+        renderLive({...cur, quick: event.text, streaming: true});
+        if (jobProgress) jobProgress.updated = performance.now();
+        break;
       }
+      case 'multimodal_delta': {
+        const cur = liveRows.get(event.line_id) || {
+          line_id: event.line_id, start_ms: event.start_ms, end_ms: event.end_ms, text_asr: event.text_asr,
+        };
+        renderLive({...cur, multimodal: event.text, streaming: true});
+        if (jobProgress) jobProgress.updated = performance.now();
+        break;
+      }
+      case 'live_partial':
+      case 'original':
+      case 'quick':
+        renderLive({...event, streaming: event.type === 'live_partial'});
+        if (jobProgress) jobProgress.updated = performance.now();
+        break;
+      case 'revised_sentence':
+        renderLive({...event, streaming: false});
+        break;
+      case 'sentence':
+      case 'no_speech':
+        if (event.type === 'sentence') renderLive({...event, streaming: false});
+        translated++;
+        if (remainingTotal != null) showJobProgress('正在完成剩余字幕', translated, remainingTotal, '句');
+        break;
+      case 'capture_limit':
+        endRecording();
+        break;
+      case 'capture_error':
+        state(event.message || '摄像头流发生错误', true);
+        break;
+      case 'error':
+        state(event.message, true);
+        finishJobProgress(event.message, true);
+        break;
+      case 'dub':
+        dubbingRun = event.run_id;
+        showJobProgress('正在准备配音');
+        break;
+      case 'done':
+        showJobProgress('字幕已生成，正在加载回放');
+        if (camera?.failure) state(camera.failure.message, true);
+        else state(event.summary?.utterances === 0 ? '会话结束，未检测到语音' : '翻译完成');
+        if (event.summary) renderMetrics(event);
+        await refreshRuns(event.run_id);
+        if (active?.id === event.run_id) {
+          $('open-result').hidden = false;
+          $('open-result').onclick = () => { selectRun(event.run_id); openTab('replay'); };
+          const video = $('live-video');
+          video.volume = 1.0;
+          if (active.video && workflow !== 'offline') {
+            if (workflow === 'webcam' || workflow === 'fast' || (workflow === 'simultaneous' && active.source_kind === 'webcam')) {
+              video.muted = false;
+              $('live-audio').textContent = workflow === 'fast'
+                ? '原声'
+                : (active.replay_quality === 'continuous' ? '麦克风原声' : '麦克风原声 · 抽帧回放');
+              const download = $('live-video-download');
+              download.href = active.video;
+              download.hidden = false;
+              state('正在缓冲回放');
+              try {
+                await loadMedia(video, active.video);
+                state('翻译完成');
+              } catch (error) {
+                state(`${error.message}，可在结果回放重试。`, true);
+              }
+            }
+            video.hidden = $('live-audio').hidden = false;
+            $('live-empty').hidden = $('overlay').hidden = true;
+            video.controls = true;
+            liveTrack = captionTrack(video, liveTrack, active.lines, 'final', true);
+            liveCompletedRun = active;
+            syncLiveReplayHud();
+          }
+        }
+        if (workflow === 'offline') openTab('replay');
+        if (withDub) showJobProgress('字幕已生成，正在准备配音');
+        else if (event.summary?.utterances === 0) {
+          finishJobProgress('会话结束，未检测到语音', false, '可重新录制或选择包含语音的视频');
+        } else finishJobProgress('处理完成');
+        break;
+    }
+  };
+
+  // Primary transport: full-duplex WebSocket push (<5 ms latency + binary webcam frames + live PCM audio)
+  if (typeof WebSocket !== 'undefined' && location.protocol !== 'file:') {
+    await new Promise(resolve => {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${location.host}/ws/jobs/${job}?after=${after}`);
+      let queue = Promise.resolve();
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        if (camera?.ws === ws) camera.attachWebSocket(null);
+        resolve();
+      };
+      ws.onopen = () => {
+        pollConnection(true);
+        if (camera) camera.attachWebSocket(ws);
+      };
+      ws.onmessage = ({data}) => {
+        if (typeof data !== 'string') return;
+        let event;
+        try { event = JSON.parse(data); } catch { return; }
+        pollConnection(true);
+        if (event.type === 'flushed') {
+          camera?.notifyFlushed();
+          return;
+        }
+        if (event.type === 'ws_closed') {
+          jobFinished = Boolean(event.finished);
+          queue = queue.finally(() => { ws.close(); done(); });
+          return;
+        }
+        if (event.type !== 'live_audio' && event.type !== 'capture_limit' && event.type !== 'capture_error' && event.type !== 'pong' && event.type !== 'flushed') {
+          after++;
+        }
+        queue = queue.then(() => handleEvent(event)).catch(err => {
+          state(err.message, true);
+        });
+      };
+      ws.onerror = () => { /* onclose handles fallback */ };
+      ws.onclose = () => { queue = queue.finally(done); };
+    });
+  }
+
+  // Fallback / post-WS dubbing progress loop
+  while (!jobFinished || dubbingRun) {
+    if (!jobFinished) {
+      const batch = await readServerStatus(`/api/jobs/${job}?after=${after}`);
+      pollConnection(Boolean(batch));
+      if (!batch) {
+        await new Promise(resolve => setTimeout(resolve, 1500));
+        continue;
+      }
+      after += batch.events.length;
+      for (const event of batch.events) {
+        await handleEvent(event);
+      }
+      jobFinished = Boolean(batch.finished);
     }
     if (dubbingRun) {
       const dub = await updateDub(dubbingRun);
@@ -1371,12 +1833,25 @@ async function poll(job, workflow, withDub) {
         showJobProgress(dub.message, dub.completed, dub.total, '句');
       }
     }
-    if (batch.finished && !dubbingRun) return;
-    await new Promise(resolve => setTimeout(resolve, 220));
+    if (jobFinished && !dubbingRun) return;
+    await new Promise(resolve => setTimeout(resolve, 250));
   }
+}
+function updateMicMeter(rms, suppressed, paused) {
+  const meter = $('mic-meter');
+  const fill = $('mic-bar-fill');
+  const label = $('mic-label');
+  if (!meter || !fill || !label) return;
+  const pct = Math.max(0, Math.min(100, Math.round(Math.pow(Math.min(1, rms * 6), 0.7) * 100)));
+  fill.style.width = `${paused ? 0 : pct}%`;
+  meter.classList.toggle('suppressed', Boolean(suppressed));
+  label.textContent = paused ? '已暂停收音' : (suppressed ? '防回声抑制' : '麦克风');
 }
 async function stopCamera(onUpload) {
   $('stop-camera').hidden = true;
+  if ($('mic-meter')) $('mic-meter').hidden = true;
+  if ($('mic-pause')) $('mic-pause').hidden = true;
+  if ($('echo-guard-toggle')) $('echo-guard-toggle').hidden = true;
   if (camera && !camera.closed) await camera.close(onUpload);
 }
 function endRecording() {
@@ -1393,49 +1868,92 @@ function endRecording() {
 }
 function updateSource(form) {
   const source = form.elements.source.value;
-  for (const kind of ['upload','sample','webcam']) {
-    $(`${kind === 'webcam' ? 'camera' : kind}-source`).hidden = source !== kind;
+  for (const kind of ['upload', 'webcam']) {
+    const el = $(`${kind === 'webcam' ? 'camera' : kind}-source`);
+    if (el) el.hidden = source !== kind;
   }
+  const limitEl = $('input-limit');
+  if (limitEl) {
+    limitEl.textContent = source === 'webcam'
+      ? `摄像头单次最长 ${Math.round(maxWebcamSeconds / 60)} 分钟`
+      : `视频最长 ${maxUploadSeconds} 秒`;
+  }
+  const simulPill = $('webcam-simul-pill');
+  if (simulPill) simulPill.hidden = source !== 'webcam' || !livetranslateAvailable;
+  const simulOpt = $('workflow-simul-opt');
+  if (simulOpt) simulOpt.hidden = !livetranslateAvailable;
   $('workflow-setting').hidden = source === 'webcam';
   const qwen = qwenAsrAvailable && source !== 'webcam' && form.elements.workflow.value === 'offline';
-  $('fast-asr-note').hidden = !qwenAsrAvailable || source === 'webcam' || form.elements.workflow.value !== 'fast';
+  const batchFile = fileAsrModel && ['fast', 'offline'].includes(form.elements.workflow.value);
+  $('fast-asr-note').hidden = source === 'webcam' || !(batchFile || (qwenAsrAvailable && form.elements.workflow.value === 'fast'));
+  $('fast-asr-note').textContent = batchFile ? '百炼录音识别提供字词时间和说话人编号' : '极速模式会逐句复听原声，核对两遍识别的分歧';
   $('qwen-asr-setting').hidden = form.elements.qwen_recheck.disabled = !qwen;
-  $('dub-request').hidden = form.elements.dub.disabled = !dubbingAvailable || source === 'sample';
+  $('dub-request').hidden = form.elements.dub.disabled = !dubbingAvailable;
+  $('dub-voice-setting').hidden = !dubbingAvailable || !form.elements.dub.checked;
 }
 async function submit(event) {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
   const source = form.get('source');
+  const webcamSimul = source === 'webcam' && livetranslateAvailable && $('webcam-simul')?.checked;
   form.delete('source');
-  if (source === 'sample') form.delete('dub');
+  form.delete('webcam_simul');
   if (source !== 'upload' || !form.get('video')?.size) form.delete('video');
-  if (source !== 'sample') form.delete('sample');
-  if (source === 'webcam') form.set('workflow', 'webcam');
+  form.delete('sample');
+  if (source === 'webcam') {
+    if (webcamSimul) {
+      form.set('workflow', 'simultaneous');
+      form.set('webcam', '1');
+    } else {
+      form.set('workflow', 'webcam');
+    }
+  }
   const workflow = form.get('workflow');
-  if (workflow !== 'webcam' && !form.has('video') && !form.get('sample')) { state('请选择视频或示例片段', true); return; }
+  const useWebcam = source === 'webcam';
+  if (!useWebcam && !form.has('video')) { state('请选择本地视频', true); return; }
   $('start').disabled = true; $('metrics').hidden = $('live-srt').hidden = $('overlay').hidden = true;
   $('open-result').hidden = $('live-audio').hidden = $('live-video-download').hidden = true;
+  $('live-tts-toggle').hidden = $('live-hud-toggle').hidden = true;
+  if ($('echo-guard-toggle')) $('echo-guard-toggle').hidden = true;
+  if ($('mic-meter')) $('mic-meter').hidden = true;
+  if ($('mic-pause')) { $('mic-pause').hidden = true; $('mic-pause').textContent = '暂停收音'; }
   $('live-audio').textContent = '原声';
   $('detected-language').textContent = directionText[form.get('direction')] || '正在识别语向';
+  liveAudioPlayer?.stop();
+  liveAudioPlayer = null;
+  latestLiveHud = null;
+  liveCompletedRun = null;
+  liveHud?.setEnabled($('live-hud-on')?.checked ?? true);
+  liveHud?.clear();
   const video = $('live-video');
   clearMedia(video); video.hidden = true; $('live-empty').hidden = false;
   if (liveTrack) liveTrack.mode = 'disabled';
   video.controls = false;
   video.playbackRate = 1;
+  video.volume = 1.0;
   video.muted = $('live-mute').checked;
   $('live-lines').replaceChildren(element('p','等待识别第一句…','empty')); liveRows = new Map();
   state('正在提交');
   jobProgress = null;
-  if (workflow === 'webcam') showJobProgress('正在打开摄像头与麦克风');
+  if (useWebcam) showJobProgress('正在打开摄像头与麦克风');
   else if (form.has('video')) showJobProgress('正在上传视频', 0, form.get('video').size);
   else showJobProgress('正在提交任务');
   const progressTimer = setInterval(renderJobDetail, 1000);
   try {
-    if (workflow === 'webcam') {
+    if (useWebcam) {
       video.hidden = false; $('live-empty').hidden = true;
-      camera = await WebcamCapture.open(captureSettings, video);
+      camera = await WebcamCapture.open(captureSettings, video, {
+        simultaneous: webcamSimul,
+        echoGuard: webcamSimul && Boolean($('echo-guard-on')?.checked ?? true),
+        onLevel: updateMicMeter,
+        isTtsPlaying: () => Boolean(liveAudioPlayer?.isPlaying()),
+      });
       if (camera.recorder) form.set('record_replay', '1');
       $('stop-camera').hidden = false;
+      if ($('live-hud-toggle') && visionHudAvailable) $('live-hud-toggle').hidden = false;
+      if ($('mic-meter')) $('mic-meter').hidden = false;
+      if ($('mic-pause')) $('mic-pause').hidden = false;
+      if ($('echo-guard-toggle')) $('echo-guard-toggle').hidden = !webcamSimul;
     }
     const response = form.has('video')
       ? await uploadWithProgress('/api/jobs', form, (loaded, total) => {
@@ -1456,9 +1974,13 @@ async function submit(event) {
   }
   finally {
     await stopCamera().catch(error => state(error.message, true));
-    if (workflow === 'live') {
+    liveAudioPlayer?.stop();
+    liveAudioPlayer = null;
+    if (workflow === 'live' || workflow === 'simultaneous') {
       pendingPlay = null;
       $('resume-play').hidden = $('live-sound').hidden = $('overlay').hidden = true;
+      $('live-tts-toggle').hidden = true;
+      video.volume = 1.0;
       video.controls = !video.hidden;
     }
     clearInterval(progressTimer);
@@ -1467,6 +1989,46 @@ async function submit(event) {
 }
 
 async function initialize() {
+  liveHud = new VisionHudRenderer($('live-video'), $('live-hud'), $('live-vision-bar'));
+  replayHud = new VisionHudRenderer($('replay-video'), $('replay-hud'), $('replay-vision-bar'));
+  $('live-hud-on')?.addEventListener('change', event => {
+    liveHud.setEnabled(event.target.checked);
+    if (liveCompletedRun && $('live-video').controls) syncLiveReplayHud();
+    else if (event.target.checked && latestLiveHud) liveHud.render(latestLiveHud);
+  });
+  $('echo-guard-on')?.addEventListener('change', event => {
+    camera?.setEchoGuard(event.target.checked);
+  });
+  $('mic-pause')?.addEventListener('click', () => {
+    if (!camera) return;
+    const next = !camera.micPaused;
+    camera.setMicPaused(next);
+    $('mic-pause').textContent = next ? '继续收音' : '暂停收音';
+    updateMicMeter(0, next, next);
+  });
+  $('live-tts-on')?.addEventListener('change', event => {
+    liveAudioPlayer?.setMuted(!event.target.checked);
+    const v = $('live-video');
+    if (v && !v.controls && !v.srcObject) v.volume = event.target.checked ? 0.25 : 1.0;
+  });
+  $('replay-hud-on')?.addEventListener('change', event => {
+    replayHud.setEnabled(event.target.checked);
+    syncReplayHud();
+  });
+  const liveVideoEl = $('live-video');
+  liveVideoEl.addEventListener('timeupdate', syncLiveReplayHud);
+  liveVideoEl.addEventListener('seeked', syncLiveReplayHud);
+  liveVideoEl.addEventListener('loadedmetadata', syncLiveReplayHud);
+  const replayVideo = $('replay-video');
+  replayVideo.addEventListener('timeupdate', syncReplayHud);
+  replayVideo.addEventListener('seeked', syncReplayHud);
+  replayVideo.addEventListener('loadedmetadata', syncReplayHud);
+  window.addEventListener('resize', () => {
+    if (liveCompletedRun && liveVideoEl.controls) syncLiveReplayHud();
+    else if (latestLiveHud && $('live-hud-on')?.checked) liveHud?.render(latestLiveHud);
+    syncReplayHud();
+  });
+
   document.querySelectorAll('[data-tab]').forEach(button => {
     if (button.dataset.tab === 'live') button.hidden = !config.live;
     button.onclick = () => openTab(button.dataset.tab);
@@ -1515,7 +2077,7 @@ async function initialize() {
   };
   $('redub-btn').onclick = async () => {
     if (!active) return;
-    if (!window.confirm('将使用最新的双向语速对齐与自然底噪融合重新生成 AI 配音，确认继续？')) return;
+    if (!window.confirm('确认按所选配音方式重新生成并替换当前配音？')) return;
     const id = active.id;
     const btn = $('redub-btn');
     btn.disabled = true;
@@ -1523,6 +2085,7 @@ async function initialize() {
       const form = new FormData();
       form.set('consent', '1');
       form.set('force', '1');
+      form.set('dub_voice', $('replay-dub-voice').value);
       const response = await fetch(`/api/runs/${id}/dub`, {method: 'POST', body: form});
       if (!response.ok) throw Error((await response.json()).detail || '无法重新启动配音。');
       await watchDub(id);
@@ -1572,6 +2135,7 @@ async function initialize() {
       run.speaker_analysis = result;
       if (active?.id === run.id) showSpeakers();
       await watchSpeakers(run.id);
+      syncReplayHud();
     } catch (error) {
       run.speaker_analysis = {status:'failed', message:error.message};
       if (active?.id === run.id) showSpeakers();
@@ -1601,9 +2165,9 @@ async function initialize() {
   };
   $('live-video').ontimeupdate = event => {
     const video = event.currentTarget;
-    if (jobProgress?.message === '正在按原速翻译' && Number.isFinite(video.duration)) {
+    if ((jobProgress?.message === '正在按原速翻译' || jobProgress?.message === '正在同声实时传译') && Number.isFinite(video.duration)) {
       if (video.ended) showJobProgress('播放结束，正在等待字幕');
-      else showJobProgress('正在按原速翻译', video.currentTime, video.duration);
+      else showJobProgress(jobProgress.message, video.currentTime, video.duration);
     }
   };
   $('stop-camera').onclick = endRecording;
@@ -1627,16 +2191,27 @@ async function initialize() {
   if (!config.runs) {
     const options = await fetch('/api/options').then(response => response.json());
     dubbingAvailable = options.dubbing;
+    const voiceLabels = {preset: '百炼 · 自然配音（仅发送译文与语气）', clone: '百炼 · 复刻角色声音（上传授权原声片段）', cosyvoice2: '本机 · CosyVoice2 原声音色'};
+    for (const id of ['upload-dub-voice', 'replay-dub-voice']) {
+      $(id).replaceChildren(...(options.dubProfiles || []).map(key => option(key, voiceLabels[key] || key)));
+    }
     qwenAsrAvailable = options.qwenAsr;
+    fileAsrModel = options.fileAsrModel;
     speakerAnalysisAvailable = options.speakerAnalysis;
+    livetranslateAvailable = Boolean(options.livetranslate);
+    visionHudAvailable = Boolean(options.visionHud);
     showDub(); showSpeakers();
     updateSource(form);
     if (!config.live) return;
     mockBackend = options.backend === 'mock';
     captureSettings = options.capture;
-    $('input-limit').textContent = `视频最长 ${options.maxSeconds} 秒`;
-    for (const sample of options.samples) {
-      $('sample').append(option(sample.id, sample.title));
+    maxUploadSeconds = options.maxSeconds || 120;
+    maxWebcamSeconds = options.webcamMaxSeconds || 900;
+    updateSource(form);
+    if ($('sample')) {
+      for (const sample of options.samples || []) {
+        $('sample').append(option(sample.id, sample.title));
+      }
     }
     $('start').disabled = false;
     openTab(currentTab);

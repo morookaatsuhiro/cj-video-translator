@@ -3,17 +3,26 @@ from __future__ import annotations
 import csv
 import json
 from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
 from queue import Queue
-from threading import Thread
+from threading import Lock, Thread
 from time import monotonic, sleep
 from typing import Callable, Iterator
 
 import numpy as np
 
-from cjvmt.asr import LANGUAGE_UNCERTAIN, asr_confidence, detect_direction, make_asr, revise_lines, trusted_context
+from cjvmt.asr import (
+    LANGUAGE_UNCERTAIN,
+    asr_confidence,
+    detect_direction,
+    make_asr,
+    revise_lines,
+    transcribe_recording,
+    trusted_context,
+)
 from cjvmt.backends import Backend, make_backend
 from cjvmt.checks import inspect_text
 from cjvmt.clip import read_wav, write_wav
@@ -21,8 +30,9 @@ from cjvmt.config import Settings, file_hash
 from cjvmt.media import ffmpeg, prepare, scale_filter
 from cjvmt.pipeline import subtitle
 from cjvmt.segment import neutralize, split_sentences
-from cjvmt.store import base_manifest, new_run, now, write_json, write_text
+from cjvmt.store import base_manifest, new_run, now, write_json, write_jsonl, write_text
 from cjvmt.translate import Translator
+from cjvmt.vision_live import LiveVisionCoordinator, should_send_visual, visual_gating_enabled
 
 EventSink = Callable[[dict], None]
 LATENCY_METRICS = ("asr", "quick", "multimodal")
@@ -211,6 +221,7 @@ def work(
     rows: list[dict],
     on_direction: EventSink | None = None,
     hotwords: tuple[str, ...] = (),
+    vision: LiveVisionCoordinator | None = None,
 ) -> None:
     translator = Translator(settings, backend)
     config = settings.values["realtime"]
@@ -245,9 +256,14 @@ def work(
             on_direction(detection)
     language = settings.values["asr"]["lang"][direction]
     session = run / "session"
-    use_async_asr = backend.identity.get("backend") != "mock"
+    is_mock = backend.identity.get("backend") == "mock"
+    use_async_asr = not is_mock
+    use_parallel_passes = backend.identity.get("backend") == "openai_compat"
+    gating_on = (not is_mock) and mode != "compare" and visual_gating_enabled()
+    prev_visual_sig = None
     asr_out: Queue = Queue()
     asr_errors: list[Exception] = []
+    rows_lock = Lock()
 
     def recognize_one(
         sentence: Sentence,
@@ -269,7 +285,8 @@ def work(
         quality = asr_confidence(groups)
         revision = None
         if hasattr(asr, "recheck") and getattr(queue, "pending", queue.qsize)() <= config["queue_max"]:
-            history = trusted_context(rows, start, "end_ms", settings)
+            with rows_lock:
+                history = trusted_context(list(rows), start, "end_ms", settings)
             revision = asr.recheck(wav, language, original, quality, history, hotwords)
             if revision and revision["applied"]:
                 original = revision["candidate"]
@@ -336,6 +353,7 @@ def work(
     with (
         (session / "session.jsonl").open("w", encoding="utf-8") as log,
         (run / "predictions.jsonl").open("w", encoding="utf-8") as predictions,
+        ThreadPoolExecutor(max_workers=4, thread_name_prefix="realtime-pass") as pool,
     ):
         try:
             for (
@@ -356,11 +374,12 @@ def work(
 
                 try:
                     text = record["model_input"]
-                    context = [
-                        previous["text_neutral" if mode == "compare" else "text_asr"]
-                        for previous in rows
-                        if start - previous["end_ms"] <= context_settings["prev_window_ms"]
-                    ]
+                    with rows_lock:
+                        context = [
+                            previous["text_neutral" if mode == "compare" else "text_asr"]
+                            for previous in rows
+                            if start - previous["end_ms"] <= context_settings["prev_window_ms"]
+                        ]
                     turns = context_settings["prev_turns"]
                     context = context[-turns:] if turns else []
                     common = {
@@ -370,27 +389,93 @@ def work(
                         "source": text,
                         "context": context,
                     }
-                    quick, calls = translator.line(
-                        **common, condition="T_neutral" if mode == "compare" else "T_asr", media={}
-                    )
-                    record["quick"] = quick["text"]
-                    record["stage_ms"]["quick_translation"] = calls[-1]["elapsed_ms"]
-                    record["latency_ms"]["quick"] = latency()
-                    emit({**record, "type": "quick"})
+                    quick_condition = "T_neutral" if mode == "compare" else "T_asr"
                     pending_total = getattr(queue, "pending", queue.qsize)() + (asr_out.qsize() if use_async_asr else 0)
                     backlog = pending_total > config["queue_max"]
-                    if not config["two_pass"] or backlog or not sentence.frames:
-                        record["skipped"] = True
-                        record["skip_reason"] = (
-                            "backlog" if backlog else ("media_unavailable" if not sentence.frames else "disabled")
+                    run_pass2 = bool(config["two_pass"] and not backlog and sentence.frames)
+
+                    visual_snap = vision.latest_state() if vision is not None else None
+                    has_ocr = bool(visual_snap and visual_snap.get("ocr"))
+                    extra_note = ""
+                    mm_condition = "T+V+A_sep"
+                    mm_media: dict = {"audio": wav, "frames": sentence.frames}
+                    if run_pass2 and gating_on:
+                        use_frames, gate_reason, prev_visual_sig = should_send_visual(
+                            sentence.frames,
+                            prev_visual_sig,
+                            text,
+                            mode=mode,
+                            has_ocr=has_ocr,
+                            enabled=True,
                         )
-                    else:
-                        full, more = translator.line(
+                        record["visual_gating"] = gate_reason
+                        if not use_frames:
+                            mm_condition = "T+A"
+                            mm_media = {"audio": wav}
+                        elif vision is not None:
+                            extra_note = vision.context_note()
+                            if gate_reason.startswith("deictic:") and sentence.frames:
+                                vision.submit_frame(
+                                    sentence.frames[-1].read_bytes(),
+                                    ts_ms=end,
+                                    force_ground=True,
+                                    reason=gate_reason,
+                                )
+
+                    if visual_snap and (
+                        visual_snap.get("objects") or visual_snap.get("ocr") or visual_snap.get("gesture")
+                    ):
+                        record["visual"] = {
+                            "objects": visual_snap["objects"],
+                            "ocr": visual_snap["ocr"],
+                            "gesture": visual_snap["gesture"],
+                            "scene": visual_snap["scene"],
+                        }
+
+                    def make_delta_cb(event_type: str, target_line: str):
+                        buf: list[str] = []
+
+                        def _cb(token: str) -> None:
+                            buf.append(token)
+                            emit(
+                                {
+                                    "type": event_type,
+                                    "line_id": target_line,
+                                    "delta": token,
+                                    "text": "".join(buf),
+                                    "start_ms": start,
+                                    "end_ms": end,
+                                    "text_asr": record["text_asr"],
+                                }
+                            )
+
+                        return _cb
+
+                    if use_parallel_passes and run_pass2:
+                        # Dispatch Pass 1 (fast MT) and Pass 2 (multimodal Omni) CONCURRENTLY!
+                        quick_fut: Future = pool.submit(
+                            translator.line,
                             **common,
-                            condition="T+V+A_sep",
-                            media={"audio": wav, "frames": sentence.frames},
-                            fps=sentence.frame_fps,
+                            condition=quick_condition,
+                            media={},
+                            on_delta=make_delta_cb("quick_delta", line),
                         )
+                        mm_fut: Future = pool.submit(
+                            translator.line,
+                            **common,
+                            condition=mm_condition,
+                            media=mm_media,
+                            fps=sentence.frame_fps,
+                            extra_note=extra_note,
+                            on_delta=make_delta_cb("multimodal_delta", line),
+                        )
+                        quick, calls = quick_fut.result()
+                        record["quick"] = quick["text"]
+                        record["stage_ms"]["quick_translation"] = calls[-1]["elapsed_ms"]
+                        record["latency_ms"]["quick"] = latency()
+                        emit({**record, "type": "quick"})
+
+                        full, more = mm_fut.result()
                         calls.extend(more)
                         if len(more) == 2:
                             record["stage_ms"]["observation"] = more[0]["elapsed_ms"]
@@ -402,6 +487,37 @@ def work(
                             checks=inspect_text(full["text"], direction, full["observation"]),
                         )
                         record["latency_ms"]["multimodal"] = latency()
+                    else:
+                        quick_cb = make_delta_cb("quick_delta", line) if use_parallel_passes else None
+                        quick, calls = translator.line(**common, condition=quick_condition, media={}, on_delta=quick_cb)
+                        record["quick"] = quick["text"]
+                        record["stage_ms"]["quick_translation"] = calls[-1]["elapsed_ms"]
+                        record["latency_ms"]["quick"] = latency()
+                        emit({**record, "type": "quick"})
+                        if not run_pass2:
+                            record["skipped"] = True
+                            record["skip_reason"] = (
+                                "backlog" if backlog else ("media_unavailable" if not sentence.frames else "disabled")
+                            )
+                        else:
+                            full, more = translator.line(
+                                **common,
+                                condition=mm_condition,
+                                media=mm_media,
+                                fps=sentence.frame_fps,
+                                extra_note=extra_note,
+                            )
+                            calls.extend(more)
+                            if len(more) == 2:
+                                record["stage_ms"]["observation"] = more[0]["elapsed_ms"]
+                            record["stage_ms"]["multimodal_translation"] = more[-1]["elapsed_ms"]
+                            record.update(
+                                multimodal=full["text"],
+                                changed=quick["text"] != full["text"],
+                                observation=full["observation"],
+                                checks=inspect_text(full["text"], direction, full["observation"]),
+                            )
+                            record["latency_ms"]["multimodal"] = latency()
                     if rows and mode != "compare" and not backlog:
                         joint = refine_session_boundary(translator, rows[-1], record, direction, run.name)
                         if joint:
@@ -416,7 +532,8 @@ def work(
                             json.dumps({**call, "line_id": line, "run_id": run.name}, ensure_ascii=False) + "\n"
                         )
                     predictions.flush()
-                    rows.append(record)
+                    with rows_lock:
+                        rows.append(record)
                     last_row_offset = log.tell()
                     log.write(json.dumps(record, ensure_ascii=False) + "\n")
                     log.flush()
@@ -603,6 +720,15 @@ def run_session(
         ring = Ring(round(rate * config["ring_buffer_sec"]))
         detector = SilenceDetector(rate, config, settings.values["segment"]["min_dur_ms"])
         index = 0
+        vision: LiveVisionCoordinator | None = None
+        if backend_name != "mock" and mode != "compare":
+            vision = LiveVisionCoordinator(
+                settings,
+                engine,
+                publish,
+                vision_log=session / "vision.jsonl",
+            )
+            vision.start()
         publish(
             {
                 "type": "ready",
@@ -631,6 +757,7 @@ def run_session(
                     rows,
                     on_direction,
                     hotwords,
+                    vision=vision,
                 )
             except Exception as error:
                 errors.append(error)
@@ -658,12 +785,23 @@ def run_session(
                 start = ring.end
                 ring.frames.extend(new_frames)
                 ring.append(audio)
+                if vision is not None and new_frames:
+                    latest_ts, latest_path = new_frames[-1]
+                    if latest_path.is_file():
+                        rms = float(np.sqrt(np.mean((audio.astype(np.float32) / 32768.0) ** 2))) if audio.size else 0.0
+                        vision.submit_frame(
+                            latest_path.read_bytes(),
+                            ts_ms=round(latest_ts * 1000 / rate),
+                            audio_rms=rms,
+                        )
                 submit(detector.feed(start, ring.end, probability(audio)))
             submit(detector.finish())
             publish({"type": "progress", "message": "正在完成剩余字幕", "stage": "remaining", "total": index})
         finally:
             queue.put(None)
             worker.join()
+            if vision is not None:
+                vision.close()
         if errors:
             raise errors[0]
         publish({"type": "progress", "message": "正在导出字幕"})
@@ -771,17 +909,6 @@ def fast_file_run(
 
         engine = engine or make_backend(settings, backend_name)
         asr = asr or make_asr(settings, backend_name)
-        if direction == "auto":
-            emit({"type": "progress", "message": "正在识别源语言"})
-            t_lang = monotonic()
-            detection = detect_direction(asr, out / "media/audio.wav", settings)
-            startup["language_probe"] = milliseconds(t_lang)
-            if not detection:
-                raise ValueError(LANGUAGE_UNCERTAIN)
-            direction = detection["direction"]
-            manifest.update(direction=direction, language_detection=detection)
-            emit({"type": "language", **detection})
-
         if hasattr(engine, "warm"):
             emit({"type": "progress", "message": "正在准备翻译模型"})
             t_warm = monotonic()
@@ -791,7 +918,7 @@ def fast_file_run(
         manifest.update(
             model=engine.identity,
             asr={
-                "model": asr.model_id,
+                "model": getattr(asr, "file_model", None) or asr.model_id,
                 "revision": asr.revision,
                 "device": getattr(asr, "device", None),
                 "compute_type": getattr(asr, "compute_type", None),
@@ -802,15 +929,19 @@ def fast_file_run(
         emit({"type": "progress", "message": "正在高精度识别语音并智能断句"})
         t_asr = monotonic()
         samples, sample_rate = read_wav(out / "media/audio.wav")
-        groups = asr.transcribe(
-            out / "media/audio.wav",
-            settings.values["asr"]["lang"][direction],
-            duration_ms=info["duration_ms"],
+        groups, detection = transcribe_recording(
+            asr, out / "media/audio.wav", direction, settings, info["duration_ms"], hotwords
         )
+        if detection:
+            direction = detection["direction"]
+            manifest.update(direction=direction, language_detection=detection)
+            emit({"type": "language", **detection})
+        if getattr(asr, "file_model", None):
+            write_jsonl(out / "asr.jsonl", groups)
         sentences = split_sentences(groups, direction, settings, info["duration_ms"])
         if sentences:
             revise_lines(asr, sentences, samples, sample_rate, direction, settings, hotwords)
-        if sentences and backend_name != "mock":
+        if sentences and backend_name != "mock" and not getattr(asr, "file_model", None):
             if qwen_asr.available():
                 emit({"type": "progress", "message": "正在逐句复听原声，核对两遍识别的分歧"})
                 manifest["asr"]["qwen_recheck"] = qwen_asr.revise(
@@ -827,6 +958,9 @@ def fast_file_run(
             quick_jobs, mm_jobs, line_meta = [], [], []
             pre_ms = round(config["pre_context_sec"] * 1000)
             max_frames = config["max_frames"]
+            gating_on = backend_name != "mock" and mode != "compare" and visual_gating_enabled()
+            prev_visual_sig = None
+            gate_reasons: list[str | None] = []
             for line in sentences:
                 lid = line["line_id"]
                 start_ms, end_ms = line["t_start_abs_ms"], line["t_end_abs_ms"]
@@ -853,42 +987,221 @@ def fast_file_run(
                     "context": line["context"],
                 }
                 quick_jobs.append({**common, "condition": "T_neutral" if mode == "compare" else "T_asr", "media": {}})
+                mm_condition = "T+V+A_sep"
+                mm_media: dict = {"audio": wav, "frames": tuple(selected_frames)}
+                gate_reason = None
+                if gating_on:
+                    use_frames, gate_reason, prev_visual_sig = should_send_visual(
+                        selected_frames,
+                        prev_visual_sig,
+                        text,
+                        mode=mode,
+                        enabled=True,
+                    )
+                    if not use_frames:
+                        mm_condition = "T+A"
+                        mm_media = {"audio": wav}
+                gate_reasons.append(gate_reason)
                 mm_jobs.append(
                     {
                         **common,
-                        "condition": "T+V+A_sep",
-                        "media": {"audio": wav, "frames": tuple(selected_frames)},
+                        "condition": mm_condition,
+                        "media": mm_media,
                         "fps": frame_fps,
                     }
                 )
                 line_meta.append((line, wav, selected_frames))
 
-            emit(
-                {"type": "progress", "message": "正在并发批量生成快速译文", "completed": 0, "total": len(sentences) * 2}
-            )
-            quick_results = translator.lines_batch(quick_jobs)
-            emit(
-                {
-                    "type": "progress",
-                    "message": "正在并发批量执行多模态音画修订",
-                    "completed": len(sentences),
-                    "total": len(sentences) * 2,
-                }
-            )
-            mm_results = translator.lines_batch(mm_jobs)
+            if backend_name == "openai_compat":
+                from cjvmt.vision_live import LiveFaceTracker, VisualGrounder
+
+                total_steps = len(sentences) * 2
+                completed_steps = 0
+                progress_lock = Lock()
+                emit(
+                    {
+                        "type": "progress",
+                        "message": "正在双通道并发生成快速译文与音画修订",
+                        "completed": 0,
+                        "total": total_steps,
+                    }
+                )
+                quick_slots: list[tuple[dict, list[dict]] | None] = [None] * len(sentences)
+                mm_slots: list[tuple[dict, list[dict]] | None] = [None] * len(sentences)
+                vision_by_line: dict[str, dict] = {}
+
+                def run_quick_one(idx: int) -> None:
+                    nonlocal completed_steps
+                    res = translator.line(**quick_jobs[idx])
+                    quick_slots[idx] = res
+                    line, wav, selected_frames = line_meta[idx]
+                    with progress_lock:
+                        completed_steps += 1
+                        done_now = completed_steps
+                    emit(
+                        {
+                            "type": "quick",
+                            "line_id": line["line_id"],
+                            "start_ms": line["t_start_abs_ms"],
+                            "end_ms": line["t_end_abs_ms"],
+                            "text_asr": line["text_asr"],
+                            **({"speaker_ids": [line["speaker_id"]]} if "speaker_id" in line else {}),
+                            "quick": res[0]["text"],
+                            "changed": False,
+                            "skipped": False,
+                        }
+                    )
+                    emit(
+                        {
+                            "type": "progress",
+                            "message": "正在双通道并发生成快速译文与音画修订",
+                            "completed": done_now,
+                            "total": total_steps,
+                        }
+                    )
+
+                def run_mm_one(idx: int) -> None:
+                    nonlocal completed_steps
+                    res = translator.line(**mm_jobs[idx])
+                    mm_slots[idx] = res
+                    with progress_lock:
+                        completed_steps += 1
+                        done_now = completed_steps
+                    emit(
+                        {
+                            "type": "progress",
+                            "message": "正在双通道并发生成快速译文与音画修订",
+                            "completed": done_now,
+                            "total": total_steps,
+                        }
+                    )
+
+                def run_keyframe_grounding() -> list[dict]:
+                    grounder = VisualGrounder(engine)
+                    face_tracker = LiveFaceTracker(settings)
+                    has_faces = face_tracker.available()
+                    if (not grounder.available() and not has_faces) or not all_frames or mode == "compare":
+                        return []
+                    # Sample up to 4 representative frames for cloud VL object/OCR grounding
+                    picks: list[tuple[int, str, Path]] = []
+                    step_idx = np.linspace(0, len(line_meta) - 1, min(4, len(line_meta)), dtype=int)
+                    for i in dict.fromkeys(int(x) for x in step_idx):
+                        line, _, frames = line_meta[i]
+                        if frames:
+                            picks.append((line["t_start_abs_ms"], line["line_id"], frames[len(frames) // 2]))
+                    events_out: list[dict] = []
+                    grounded_ts: set[int] = set()
+                    try:
+                        # 1. Fast CPU face/lip detection across up to 12 evenly spaced video frames (~8 ms/frame, 0 VRAM)
+                        face_by_ts: dict[int, list[dict]] = {}
+                        if has_faces:
+                            face_indices = np.linspace(0, len(all_frames) - 1, min(12, len(all_frames)), dtype=int)
+                            for fi in dict.fromkeys(int(x) for x in face_indices):
+                                fpath = all_frames[fi]
+                                if not fpath.is_file():
+                                    continue
+                                ts_ms = round(fi * 1000 / frame_fps)
+                                detected = face_tracker.detect(fpath, ts_ms=ts_ms, audio_rms=0.05)
+                                if detected:
+                                    face_by_ts[ts_ms] = detected
+
+                        # 2. Cloud VL object/OCR/gesture grounding merged with nearest CPU face boxes
+                        for ts_ms, lid, fpath in picks:
+                            if not fpath.is_file():
+                                continue
+                            info_g = (
+                                grounder.ground(fpath.read_bytes())
+                                if grounder.available()
+                                else {"objects": [], "gesture": "", "ocr": [], "scene": ""}
+                            )
+                            faces_now = face_tracker.detect(fpath, ts_ms=ts_ms, audio_rms=0.05) if has_faces else []
+                            if info_g["objects"] or info_g["ocr"] or info_g["gesture"] or faces_now:
+                                snap = {
+                                    "ts_ms": ts_ms,
+                                    "line_id": lid,
+                                    "faces": faces_now,
+                                    "objects": info_g["objects"],
+                                    "gesture": info_g["gesture"],
+                                    "ocr": info_g["ocr"],
+                                    "scene": info_g["scene"],
+                                    "gating": "fast_keyframe",
+                                }
+                                vision_by_line[lid] = snap
+                                events_out.append(snap)
+                                grounded_ts.add(ts_ms)
+                                emit({"type": "vision_hud", **snap})
+
+                        # 3. Append additional face-only timeline snapshots for smooth Replay HUD box tracking
+                        latest_obj_snap = events_out[-1] if events_out else None
+                        for ts_ms, faces in sorted(face_by_ts.items()):
+                            if any(abs(ts_ms - gts) < 300 for gts in grounded_ts):
+                                continue
+                            events_out.append(
+                                {
+                                    "ts_ms": ts_ms,
+                                    "faces": faces,
+                                    "objects": latest_obj_snap["objects"] if latest_obj_snap else [],
+                                    "gesture": latest_obj_snap["gesture"] if latest_obj_snap else "",
+                                    "ocr": latest_obj_snap["ocr"] if latest_obj_snap else [],
+                                    "scene": latest_obj_snap["scene"] if latest_obj_snap else "",
+                                    "gating": "fast_face_track",
+                                }
+                            )
+                        events_out.sort(key=lambda item: item["ts_ms"])
+                    finally:
+                        face_tracker.close()
+                    return events_out
+
+                workers = max(2, min(6, getattr(engine, "max_workers", 3) * 2))
+                with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fast-dual") as pool:
+                    vision_fut = pool.submit(run_keyframe_grounding)
+                    quick_futs = [pool.submit(run_quick_one, i) for i in range(len(sentences))]
+                    mm_futs = [pool.submit(run_mm_one, i) for i in range(len(sentences))]
+                    for fut in quick_futs:
+                        fut.result()
+                    for fut in mm_futs:
+                        fut.result()
+                    vision_records = vision_fut.result()
+                if vision_records:
+                    with (session / "vision.jsonl").open("w", encoding="utf-8") as vstream:
+                        for vrec in vision_records:
+                            vstream.write(json.dumps(vrec, ensure_ascii=False) + "\n")
+                quick_results = [item for item in quick_slots if item is not None]
+                mm_results = [item for item in mm_slots if item is not None]
+            else:
+                emit(
+                    {
+                        "type": "progress",
+                        "message": "正在并发批量生成快速译文",
+                        "completed": 0,
+                        "total": len(sentences) * 2,
+                    }
+                )
+                quick_results = translator.lines_batch(quick_jobs)
+                emit(
+                    {
+                        "type": "progress",
+                        "message": "正在并发批量执行多模态音画修订",
+                        "completed": len(sentences),
+                        "total": len(sentences) * 2,
+                    }
+                )
+                mm_results = translator.lines_batch(mm_jobs)
+                vision_by_line = {}
 
             with (
                 (session / "session.jsonl").open("w", encoding="utf-8") as log,
                 (out / "predictions.jsonl").open("w", encoding="utf-8") as predictions,
             ):
-                for (line, wav, selected_frames), (quick_out, quick_calls), (mm_out, mm_calls) in zip(
-                    line_meta, quick_results, mm_results, strict=True
+                for (line, wav, selected_frames), (quick_out, quick_calls), (mm_out, mm_calls), gate_reason in zip(
+                    line_meta, quick_results, mm_results, gate_reasons, strict=True
                 ):
                     lid = line["line_id"]
                     start_ms, end_ms = line["t_start_abs_ms"], line["t_end_abs_ms"]
                     quick_ms = quick_calls[-1]["elapsed_ms"]
                     obs_ms = mm_calls[0]["elapsed_ms"] if len(mm_calls) == 2 else None
                     mm_ms = mm_calls[-1]["elapsed_ms"]
+                    vinfo = vision_by_line.get(lid)
                     record = {
                         "line_id": lid,
                         "start_ms": start_ms,
@@ -903,7 +1216,7 @@ def fast_file_run(
                         "latency_ms": {
                             "asr": per_line_asr_ms,
                             "quick": round(per_line_asr_ms + quick_ms, 1),
-                            "multimodal": round(per_line_asr_ms + quick_ms + (obs_ms or 0) + mm_ms, 1),
+                            "multimodal": round(per_line_asr_ms + max(quick_ms, (obs_ms or 0) + mm_ms), 1),
                         },
                         "stage_ms": {
                             "vad_wait": 0.0,
@@ -916,6 +1229,19 @@ def fast_file_run(
                         "asr_warning": line["asr_warning"],
                         "asr_confidence": line["asr_confidence"],
                         **({"asr_recheck": line["asr_recheck"]} if "asr_recheck" in line else {}),
+                        **({"visual_gating": gate_reason} if gate_reason else {}),
+                        **(
+                            {
+                                "visual": {
+                                    "objects": vinfo["objects"],
+                                    "ocr": vinfo["ocr"],
+                                    "gesture": vinfo["gesture"],
+                                    "scene": vinfo["scene"],
+                                }
+                            }
+                            if vinfo
+                            else {}
+                        ),
                         "quick": quick_out["text"],
                         "multimodal": mm_out["text"],
                         "changed": quick_out["text"] != mm_out["text"],

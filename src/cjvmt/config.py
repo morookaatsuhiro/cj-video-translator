@@ -49,6 +49,7 @@ class Settings:
     values: dict
     prompts: dict
     glossary: tuple[dict, ...] = ()
+    dub_voice: str | None = None
 
     def matched_terms(self, source: str) -> list[dict]:
         text = source.casefold()
