@@ -21,11 +21,12 @@ vercel sandbox copy deploy/vercel/provision-worker.sh cjvmt-worker:/tmp/provisio
 vercel sandbox exec --project cjvmt-private cjvmt-worker -- bash /tmp/provision-worker.sh
 ```
 
-在项目的生产环境中，将 `CJVMT_OWNER_PASSWORD`（由密码管理器生成的高熵随机密码）和 `OPENAI_COMPAT_API_KEY`（北京地域的百炼 Key）设为 Sensitive 类型。再发布入口。
+在项目的生产环境中，将私人访问密码、独立生成的会话签名密钥和北京地域的百炼 Key 设为 Sensitive 类型，再发布入口。
 
 ```bash
 cd deploy/vercel
 vercel env add CJVMT_OWNER_PASSWORD production --sensitive
+openssl rand -hex 32 | vercel env add CJVMT_SESSION_SECRET production --sensitive
 vercel env add OPENAI_COMPAT_API_KEY production --sensitive
 vercel deploy --prod
 ```

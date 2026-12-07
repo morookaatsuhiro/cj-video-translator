@@ -64,13 +64,14 @@ export default async function entry(req, res) {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
   if (req.method === "GET" || req.method === "HEAD") return res.status(200).send(login());
   if (req.method !== "POST") return res.status(405).end();
-  if (!process.env.CJVMT_OWNER_PASSWORD || !process.env.OPENAI_COMPAT_API_KEY) return res.status(503).send(layout("<p>私人工作室尚未配置。</p>"));
+  const { CJVMT_OWNER_PASSWORD, CJVMT_SESSION_SECRET, OPENAI_COMPAT_API_KEY } = process.env;
+  if (!CJVMT_OWNER_PASSWORD || !CJVMT_SESSION_SECRET || !OPENAI_COMPAT_API_KEY) return res.status(503).send(layout("<p>私人工作室尚未配置。</p>"));
   const form = typeof req.body === "string" ? Object.fromEntries(new URLSearchParams(req.body)) : req.body;
-  if (typeof form?.password !== "string" || form.password.length > 256 || !timingSafeEqual(digest(form.password), digest(process.env.CJVMT_OWNER_PASSWORD))) {
+  if (typeof form?.password !== "string" || form.password.length > 256 || !timingSafeEqual(digest(form.password), digest(CJVMT_OWNER_PASSWORD))) {
     return res.status(401).send(login("<p role='alert'>访问密码有误。</p>"));
   }
   try {
-    const key = hmac(process.env.CJVMT_OWNER_PASSWORD, "cjvmt worker signing key v1");
+    const key = hmac(CJVMT_SESSION_SECRET, `cjvmt worker signing key v2\n${CJVMT_OWNER_PASSWORD}`);
     const url = await openWorker(key);
     const value = `${Math.floor(Date.now() / 1000) + 60}.${randomBytes(16).toString("hex")}`;
     const grant = value + "." + hmac(key, `grant\n${url.hostname}\n${value}`);
