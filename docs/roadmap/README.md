@@ -14,7 +14,7 @@
 
 ## 结课后怎么恢复
 
-1. 把根目录的 `AGENTS.md`、`GOALS.md` 移到 `docs/archive/`，改名为 `AGENTS_mvp.md`、`GOALS_mvp.md`。
+1. 创建 `docs/archive/` 目录，把根目录的 `AGENTS.md`、`GOALS.md` 移入该目录，改名为 `AGENTS_mvp.md`、`GOALS_mvp.md`。
 2. 把本目录的 `AGENTS_full_v0.3.md` 复制到根目录，改名为 `AGENTS.md`；`PHASED_GOALS_full_v0.3.md` 复制为根目录的 `PHASED_GOALS.md`；`HUMAN_TASKS_full_v0.3.md` 复制为 `docs/HUMAN_TASKS.md`。
 3. 删掉这三个文件开头的“存档说明”。
 4. 在 `docs/decision_log.md` 记一条：恢复完整计划。并写明结课版已经完成了哪些部分。

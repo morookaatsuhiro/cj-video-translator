@@ -13,6 +13,7 @@ FPS = 12
 WIDTH, HEIGHT = 640, 384
 WINDOW_MS = 2200
 VOICE_CLUSTER_DISTANCE = 0.60
+FACE_IDENTITY = "sface_v1"
 
 
 def voice_windows(start: int, end: int) -> list[tuple[int, int]]:
@@ -73,18 +74,42 @@ def iou(a: tuple, b: tuple) -> float:
     return x * y / max((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - x * y, 1e-6)
 
 
-def face_tracks(video: str, ffmpeg: str, model: str, yunet: str, duration_ms: int, progress) -> list[list[tuple]]:
+def identify_faces(vectors, gallery):
+    """Match a whole frame at once. A person can occupy at most one box in a frame."""
+    ids = [None] * len(vectors)
+    claimed = {}
+    new = []
+    for index, vector in enumerate(vectors):
+        scores = sorted(((float(vector @ center), i) for i, center in enumerate(gallery)), reverse=True)
+        if not scores or scores[0][0] < 0.36:
+            new.append(index)
+        elif scores[0][0] >= 0.48 and (len(scores) == 1 or scores[0][0] - scores[1][0] >= 0.09):
+            claimed.setdefault(scores[0][1], []).append(index)
+    for person, matches in claimed.items():
+        if len(matches) == 1:
+            index = matches[0]
+            ids[index] = person
+            center = 0.95 * gallery[person] + 0.05 * vectors[index]
+            gallery[person] = center / np.linalg.norm(center)
+    for index in new:
+        ids[index] = len(gallery)
+        gallery.append(vectors[index].copy())
+    return ids
+
+
+def face_tracks(
+    video: str, ffmpeg: str, model: str, yunet: str, duration_ms: int, progress, sface=None
+) -> list[list[tuple]]:
     import cv2
     import mediapipe as mp
 
     cv2.setNumThreads(2)
     locator = cv2.FaceDetectorYN.create(yunet, "", (WIDTH, HEIGHT), score_threshold=0.72)
+    recognizer = cv2.FaceRecognizerSF.create(sface, "") if sface else None
+    gallery = []
     vision = mp.tasks.vision
     options = vision.FaceLandmarkerOptions(base_options=mp.tasks.BaseOptions(model_asset_path=model))
-    filters = (
-        f"fps={FPS}:start_time=0,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease,"
-        f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2"
-    )
+    filters = f"fps={FPS}:start_time=0,scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease"
     args = [
         ffmpeg,
         "-nostdin",
@@ -106,29 +131,39 @@ def face_tracks(video: str, ffmpeg: str, model: str, yunet: str, duration_ms: in
         "-pix_fmt",
         "rgb24",
         "-f",
-        "rawvideo",
+        "image2pipe",
+        "-c:v",
+        "ppm",
         "pipe:1",
     ]
     tracks: list[list[tuple]] = []
     active: dict[int, tuple] = {}
-    size = WIDTH * HEIGHT * 3
     with (
         vision.FaceLandmarker.create_from_options(options) as detector,
         subprocess.Popen(args, stdout=subprocess.PIPE) as pipe,
     ):
         for index in count():
-            frame = pipe.stdout.read(size)
-            if len(frame) != size:
+            magic = pipe.stdout.readline()
+            if not magic:
                 break
+            if magic.strip() != b"P6":
+                raise ValueError("Invalid FFmpeg RGB frame")
+            width, height = map(int, pipe.stdout.readline().split())
+            if pipe.stdout.readline().strip() != b"255":
+                raise ValueError("Unsupported FFmpeg RGB depth")
+            frame = pipe.stdout.read(width * height * 3)
             ms = round(index * 1000 / FPS)
-            rgb = np.frombuffer(frame, dtype=np.uint8).reshape(HEIGHT, WIDTH, 3)
-            _, faces = locator.detect(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+            rgb = np.frombuffer(frame, dtype=np.uint8).reshape(height, width, 3)
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            locator.setInputSize((width, height))
+            _, faces = locator.detect(bgr)
             active = {i: face for i, face in active.items() if ms - face[0] <= 250}
             used = set()
-            for face in faces[:4] if faces is not None else ():
+            detections, vectors = [], []
+            for face in faces if faces is not None else ():
                 x, y, w, h = face[:4]
-                left, right = max(0, int(x - w * 0.20)), min(WIDTH, round(x + w * 1.20))
-                top, bottom = max(0, int(y - h * 0.20)), min(HEIGHT, round(y + h * 1.20))
+                left, right = max(0, int(x - w * 0.20)), min(width, round(x + w * 1.20))
+                top, bottom = max(0, int(y - h * 0.20)), min(height, round(y + h * 1.20))
                 if min(right - left, bottom - top) < 30:
                     continue
                 crop = np.ascontiguousarray(rgb[top:bottom, left:right])
@@ -141,7 +176,15 @@ def face_tracks(video: str, ffmpeg: str, model: str, yunet: str, duration_ms: in
                 if mouth_width < 9:
                     continue
                 mouth = abs(points[14].y - points[13].y) * crop.shape[0] / mouth_width
-                box = (float(x / WIDTH), float(y / HEIGHT), float((x + w) / WIDTH), float((y + h) / HEIGHT))
+                box = (float(x / width), float(y / height), float((x + w) / width), float((y + h) / height))
+                if recognizer is not None:
+                    vector = recognizer.feature(recognizer.alignCrop(bgr, face)).flatten()
+                    norm = np.linalg.norm(vector)
+                    if not np.isfinite(norm) or norm < 1e-6:
+                        continue
+                    vectors.append(vector / norm)
+                    detections.append((ms, mouth, box))
+                    continue
                 matches = [(iou(face[2], box), i) for i, face in active.items() if i not in used]
                 overlap, face_id = max(matches, default=(0, -1))
                 if overlap < 0.30:
@@ -150,6 +193,12 @@ def face_tracks(video: str, ffmpeg: str, model: str, yunet: str, duration_ms: in
                 active[face_id] = (ms, mouth, box)
                 tracks[face_id].append(active[face_id])
                 used.add(face_id)
+            if detections:
+                identities = identify_faces(vectors, gallery)
+                tracks.extend([] for _ in range(len(gallery) - len(tracks)))
+                for identity, detection in zip(identities, detections, strict=True):
+                    if identity is not None:
+                        tracks[identity].append(detection)
             if index % FPS == 0:
                 progress("正在核对画面口型", min(ms // 1000, duration_ms // 1000), (duration_ms + 999) // 1000, "秒")
         pipe.stdout.close()
@@ -167,7 +216,7 @@ def correlation(a: np.ndarray, b: np.ndarray) -> float:
 def match_face(audio: np.ndarray, tracks: list[list[tuple]], start: int, end: int) -> dict | None:
     candidates = []
     half = RATE // FPS // 2
-    for track in tracks:
+    for track_id, track in enumerate(tracks, 1):
         visible = [(ms, mouth, box) for ms, mouth, box in track if start <= ms < end]
         if len(visible) < max(12, round((end - start) * FPS / 2000)):
             continue
@@ -194,7 +243,7 @@ def match_face(audio: np.ndarray, tracks: list[list[tuple]], start: int, end: in
         frame = int(np.argmax(mouth))
         x = (boxes[frame][0] + boxes[frame][2]) / 2
         candidates.append(
-            (score, times[frame], "left" if x < 0.38 else "right" if x > 0.62 else "center", boxes[frame])
+            (score, times[frame], "left" if x < 0.38 else "right" if x > 0.62 else "center", boxes[frame], track_id)
         )
     candidates.sort(reverse=True)
     if (
@@ -203,8 +252,9 @@ def match_face(audio: np.ndarray, tracks: list[list[tuple]], start: int, end: in
         or (len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.14)
     ):
         return None
-    score, time_ms, side, box = candidates[0]
+    score, time_ms, side, box, track_id = candidates[0]
     return {
+        "track_id": track_id,
         "side": side,
         "time_ms": time_ms,
         "mouth_audio_score": round(score, 3),
@@ -252,6 +302,60 @@ def local_speaker_ids(data, lines, audio, speech, progress):
     }
 
 
+def bind_people(rows, tracks):
+    """Use visible speaking turns as anchors. Only an unambiguous voice can bridge an offscreen turn."""
+    anchors = {}
+    times = [np.array([ms for ms, _, _ in track]) for track in tracks]
+    visible = {}
+    ordered = sorted(rows.items(), key=lambda item: item[1]["start_ms"])
+    previous_end = 0
+    for index, (key, row) in enumerate(ordered):
+        start, end = row["start_ms"], row["end_ms"]
+        overlap = start < previous_end or (index + 1 < len(ordered) and ordered[index + 1][1]["start_ms"] < end)
+        previous_end = max(previous_end, end)
+        voices = row["speaker_ids"]
+        face = row.get("face") or {}
+        person = face.get("track_id")
+        row["person_id"] = None
+        row["person_source"] = "unconfirmed"
+        visible[key] = {
+            person
+            for person, timestamps in enumerate(times, 1)
+            if timestamps.searchsorted(row["start_ms"]) < timestamps.searchsorted(row["end_ms"])
+        }
+        if overlap or len(voices) > 1 or row.get("mixed_faces"):
+            row["person_source"] = "mixed"
+        elif len(voices) == 1 and person and face["mouth_audio_score"] >= 0.35 and row.get("speech_ms", 0) >= 550:
+            row.update(person_id=person, person_source="lip_sync")
+            counts = anchors.setdefault(voices[0], {})
+            counts[person] = counts.get(person, 0) + 1
+    for key, row in rows.items():
+        face = row.get("face") or {}
+        person = face.get("track_id")
+        voices = row["speaker_ids"]
+        if (
+            row["person_source"] == "unconfirmed"
+            and len(voices) == 1
+            and row.get("speech_ms", 0) >= 550
+            and person
+            and visible[key] == {person}
+            and person in anchors.get(voices[0], {})
+            and (len(anchors[voices[0]]) == 1 or face["mouth_audio_score"] >= 0.32)
+        ):
+            # A weaker but unique lip match corroborates a strong match in a different turn.
+            row.update(person_id=person, person_source="lip_sync")
+            anchors[voices[0]][person] += 1
+    for key, row in rows.items():
+        if row["person_source"] != "unconfirmed" or len(row["speaker_ids"]) != 1 or not row.get("speech_ms"):
+            continue
+        hits = anchors.get(row["speaker_ids"][0], {})
+        if len(hits) == 1 and max(hits.values()) >= 2:
+            person = next(iter(hits))
+            seen = visible[key]
+            if not seen or seen == {person}:
+                row.update(person_id=person, person_source="linked_visible" if seen else "linked_voice")
+
+
 def analyze(data: dict, progress) -> dict:
     import pyworld
     import soundfile
@@ -278,6 +382,7 @@ def analyze(data: dict, progress) -> dict:
                 data["face_detector"],
                 max(line["end_ms"] for line in lines),
                 progress,
+                data.get("face_recognizer"),
             )
             vision_status = "complete"
         except Exception as error:
@@ -303,6 +408,17 @@ def analyze(data: dict, progress) -> dict:
             face = match_face(audio, tracks, start, end)
             if face:
                 row["face"] = face
+            if data.get("face_recognizer") and len(tracks) > 1 and end - start >= 2500:
+                # A subtitle can cover a change of speaker even when ASR returns just one voice.
+                turns = set()
+                edges = np.linspace(start, end, max(2, (end - start) // 1500) + 1, dtype=int)
+                for a, b in zip(edges[:-1], edges[1:], strict=True):
+                    candidate = match_face(audio, tracks, int(a), int(b))
+                    if candidate and candidate["mouth_audio_score"] >= 0.46:
+                        turns.add(candidate["track_id"])
+                if len(turns) > 1 or (face and turns and face["track_id"] not in turns):
+                    row.pop("face", None)
+                    row["mixed_faces"] = True
         result[line["line_id"]] = row
         progress("正在测量每句原声的语调与语速", i + 1, len(lines), "句")
     face_timeline: list[dict] = []
@@ -310,7 +426,9 @@ def analyze(data: dict, progress) -> dict:
         by_bucket: dict[int, list[dict]] = {}
         for tid, track in enumerate(tracks, start=1):
             for ms, mouth, box in track:
-                bucket = (int(ms) // 250) * 250
+                if round(ms * FPS / 1000) % 3:
+                    continue
+                bucket = int(ms)
                 entry = by_bucket.setdefault(bucket, [])
                 if all(item["id"] != tid for item in entry):
                     entry.append(
@@ -321,9 +439,13 @@ def analyze(data: dict, progress) -> dict:
                         }
                     )
         face_timeline = [{"t_ms": ts, "faces": faces} for ts, faces in sorted(by_bucket.items())]
+    identified = bool(data.get("face_recognizer")) and vision_status == "complete"
+    if identified:
+        bind_people(result, tracks)
     return {
         "lines": result,
         "vision_status": vision_status,
+        "face_identity": FACE_IDENTITY if identified else None,
         **({"voice_cluster_distance": VOICE_CLUSTER_DISTANCE} if cloud_rows is None else {}),
         "face_timeline": face_timeline,
     }

@@ -20,7 +20,7 @@
 ### D-001 训练目标由多模态 teacher 生成
 - 日期：2026-11-16
 - 决定：训练目标只取 teacher 在 `TARGET` 条件（`text_asr` + 画面 + 声音）下的译文。纯文本翻译的输出只作对照。
-- 理由和依据：答案如果只由文字决定，视频和音频对它没有信息量，模型学到的是忽略视频（`docs/review_2026-11-16.md` §4.1）。
+- 理由和依据：答案如果只由文字决定，视频和音频对它没有信息量，模型学到的是忽略视频。见[第一轮审查 §4.1](https://github.com/morookaatsuhiro/cj-video-translator/blob/308645e019ab29c7bb4a2aaf8a255e157f00ec29/docs/review_2026-11-16.md)。
 - 影响的文件：`AGENTS.md` §0；`docs/spec/02_pipeline.md` S8；`docs/spec/04_schema.md` §7
 - 状态：提议
 

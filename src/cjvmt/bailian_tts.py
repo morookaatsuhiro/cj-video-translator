@@ -14,6 +14,9 @@ import numpy as np
 from cjvmt.clip import write_wav
 from cjvmt.store import read_json, write_json
 
+CLONE_PROFILES = {"clone", "face_clone"}
+CLOUD_PROFILES = {"preset", *CLONE_PROFILES}
+
 
 def credentials(settings):
     api = settings.values["models"]["api"]
@@ -120,10 +123,14 @@ class BailianTTS:
             language = line["language"]
             voice = self.options["preset_speakers"][language]
             mode = "preset"
-            if settings.dub_voice == "clone":
+            if settings.dub_voice in CLONE_PROFILES:
                 ref = line["reference_info"]
                 if line["clone_eligible"]:
-                    ref_key = (ref["line_id"], ref["start_ms"], ref["end_ms"])
+                    ref_key = (
+                        ("person", ref["person_id"])
+                        if "person_id" in ref
+                        else (ref["line_id"], ref["start_ms"], ref["end_ms"])
+                    )
                     voice = self.enroll(Path(line["reference"]), ref_key)
                     mode = "clone"
                 else:

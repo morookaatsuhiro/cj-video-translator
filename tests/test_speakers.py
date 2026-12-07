@@ -114,3 +114,49 @@ def test_speaker_result_is_available_after_processing_and_reused(tmp_path, monke
             sleep(0.02)
         assert client.get("/files/sample/speakers.json").json() == result
         assert client.post(url).json() == result and len(calls) == 1
+
+
+def test_same_faces_keep_labels_after_a_cut_and_swapping_sides():
+    from cjvmt.speaker_worker import identify_faces
+
+    a, b = np.eye(2)
+    gallery = []
+    assert identify_faces([a, b], gallery) == [0, 1]
+    assert identify_faces([b], gallery) == [1]
+    assert identify_faces([b, a], gallery) == [1, 0]
+    # A frame with indistinguishable lookalikes cannot assign one ID to both boxes.
+    assert identify_faces([a, a], gallery) == [None, None]
+    assert identify_faces([(a + b) / np.sqrt(2)], gallery) == [None]
+
+
+def test_lips_override_a_merged_audio_label_and_offscreen_needs_consistent_anchors():
+    from cjvmt.speaker_worker import bind_people
+
+    def turn(start, voices, person=None):
+        row = dict(start_ms=start, end_ms=start + 1000, speaker_ids=voices, speech_ms=900)
+        if person:
+            row["face"] = {"track_id": person, "mouth_audio_score": 0.65}
+        return row
+
+    rows = {
+        "a": turn(0, [0], 1),
+        "b": turn(1000, [0], 2),
+        "unknown": turn(2000, [0]),
+        "c": turn(3000, [1], 2),
+        "d": turn(4000, [1], 2),
+        "offscreen": turn(5000, [1]),
+        "listener": turn(6000, [1]),
+        "overlap": turn(7000, [0, 1], 1),
+        "switch": {**turn(8000, [0]), "mixed_faces": True},
+    }
+    bind_people(rows, [[(6200, 0.1, ())]])
+    assert [rows[k]["person_id"] for k in rows] == [1, 2, None, 2, 2, 2, None, None, None]
+    assert rows["offscreen"]["person_source"] == "linked_voice"
+    assert rows["overlap"]["person_source"] == rows["switch"]["person_source"] == "mixed"
+
+
+def test_stale_audio_only_analysis_is_recomputed_for_face_mode():
+    old = {"status": "complete", "devices": {"voice": "filetrans"}}
+    assert speakers.analysis_current(old, None, require_faces=False)
+    assert not speakers.analysis_current(old, None, require_faces=True)
+    assert speakers.analysis_current({**old, "face_identity": speakers.FACE_IDENTITY}, None, require_faces=True)

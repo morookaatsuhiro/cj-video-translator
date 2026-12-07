@@ -16,11 +16,33 @@ from cjvmt.config import Settings
 from cjvmt.dubbing import runtime, translated_lines
 from cjvmt.filetrans import speaker_labels
 from cjvmt.media import executable
+from cjvmt.speaker_worker import FACE_IDENTITY
 from cjvmt.store import read_json, read_jsonl, write_json
 from cjvmt.translate import Translator, observation_data
 
 RESULT = "speakers.json"
 STATUS = "speakers_status.json"
+
+
+def face_models(settings: Settings) -> dict[str, Path]:
+    folder = settings.root / ".cache/speaker-model"
+    return {
+        "face_model": Path(os.getenv("CJVMT_FACE_LANDMARKER", folder / "face_landmarker_v1.task")),
+        "face_detector": Path(os.getenv("CJVMT_FACE_DETECTOR", folder / "face_detection_yunet_2023mar.onnx")),
+        "face_recognizer": Path(os.getenv("CJVMT_FACE_RECOGNIZER", folder / "face_recognition_sface_2021dec.onnx")),
+    }
+
+
+def face_identity_available(settings: Settings) -> bool:
+    return runtime(settings)[0].is_file() and all(path.is_file() for path in face_models(settings).values())
+
+
+def analysis_current(data, recognizer, *, require_faces: bool) -> bool:
+    return (
+        data.get("status") == "complete"
+        and (not require_faces or data.get("face_identity") == FACE_IDENTITY)
+        and (not recognizer or data.get("devices", {}).get("voice") == recognizer.file_model)
+    )
 
 
 def available(settings: Settings) -> bool:
@@ -64,7 +86,9 @@ def annotate(data: dict, lines: list[dict], direction: str) -> dict:
                 row["tone"] = {key: observation.get(key) for key in ("tone", "strength")}
             if row.get("speech_ms"):
                 row["chars_per_second"] = round(sum(c.isalnum() for c in text) * 1000 / row["speech_ms"], 1)
-            people.setdefault(row["speaker_ids"][0], []).append(row)
+            person = row.get("person_id") if data.get("face_identity") else row["speaker_ids"][0]
+            if person is not None:
+                people.setdefault(person, []).append(row)
     summaries = []
     for speaker, utterances in sorted(people.items()):
         rates = [row["chars_per_second"] for row in utterances if row.get("chars_per_second", 0) > 0]
@@ -140,12 +164,6 @@ def analyze(run: Path, manifest: dict, settings: Settings, recognizer=None) -> d
 
         speech = get_speech_timestamps(waveform.astype("float32") / 32768, VadOptions(min_silence_duration_ms=250))
         speech_ms = [[s["start"] // 16, s["end"] // 16] for s in speech]
-    face_model = Path(
-        os.getenv("CJVMT_FACE_LANDMARKER", settings.root / ".cache/speaker-model/face_landmarker_v1.task")
-    )
-    face_detector = Path(
-        os.getenv("CJVMT_FACE_DETECTOR", settings.root / ".cache/speaker-model/face_detection_yunet_2023mar.onnx")
-    )
     with TemporaryDirectory(prefix=".speaker-analysis-", dir=run) as directory:
         request = Path(directory) / "request.json"
         output = request.with_name("result.json")
@@ -156,8 +174,7 @@ def analyze(run: Path, manifest: dict, settings: Settings, recognizer=None) -> d
                 "video": str(run / "media/source.mp4"),
                 "ffmpeg": executable("ffmpeg"),
                 "embedding_model": str(model / "campplus.onnx"),
-                "face_model": str(face_model) if face_model.is_file() else None,
-                "face_detector": str(face_detector) if face_detector.is_file() else None,
+                **{name: str(path) if path.is_file() else None for name, path in face_models(settings).items()},
                 "speech_ms": speech_ms,
                 "cloud_labels": cloud_rows,
                 "lines": [{k: row[k] for k in ("line_id", "start_ms", "end_ms")} for row in lines],
@@ -175,7 +192,7 @@ def analyze(run: Path, manifest: dict, settings: Settings, recognizer=None) -> d
                     stderr=subprocess.STDOUT,
                     env=env,
                     check=True,
-                    timeout=240,
+                    timeout=max(240, 3 * duration / 1000),
                 )
         except (OSError, subprocess.SubprocessError):
             if cloud_rows is None:
@@ -189,7 +206,7 @@ def analyze(run: Path, manifest: dict, settings: Settings, recognizer=None) -> d
         devices={
             "voice": file_model or "CAMPPlus / CPU",
             "pitch": "WORLD / CPU",
-            "video": "YuNet + MediaPipe Face Landmarker / CPU",
+            "video": "YuNet + SFace + MediaPipe / CPU" if result.get("face_identity") else "YuNet + MediaPipe / CPU",
         },
     )
     return result

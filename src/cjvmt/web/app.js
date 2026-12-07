@@ -9,7 +9,7 @@ let historyFilter = 'all', historyQuery = '';
 let mockBackend = false, liveRows = new Map(), pendingPlay = null;
 let camera = null, captureSettings = null;
 let replayTrack = null, replayClip = null, liveTrack = null;
-let dubbingAvailable = false, qwenAsrAvailable = false, speakerAnalysisAvailable = false;
+let dubbingAvailable = false, qwenAsrAvailable = false, speakerAnalysisAvailable = false, faceIdentityAvailable = false;
 let fileAsrModel = null;
 let livetranslateAvailable = false, visionHudAvailable = false;
 let liveAudioPlayer = null, liveHud = null, replayHud = null, latestLiveHud = null, liveCompletedRun = null;
@@ -382,6 +382,10 @@ function speakerRow(run, row) {
 }
 function speakerLabel(info) {
   if (!info) return '';
+  if ('person_id' in info) {
+    if (info.person_id != null) return `人物 ${info.person_id}${info.person_source === 'linked_voice' ? '（画外音）' : info.person_source === 'linked_visible' ? '（声音关联）' : ''}`;
+    return info.person_source === 'mixed' ? '多人／待确认' : '人物待确认';
+  }
   if (info.speaker_ids.length > 1) return '多人／待确认';
   return info.speaker_ids.length ? `说话人 ${info.speaker_ids[0]}` : '说话人待确认';
 }
@@ -729,9 +733,10 @@ function selectLine(row, seek = false) {
     if (row.asr_recheck) { asrReview(metaBox, row.asr_recheck); hasMeta = true; }
     if (row.tone) { lineText(metaBox, '原声语气', `${[row.tone, row.strength].filter(Boolean).join(' · ')}（未核实）`); hasMeta = true; }
     if (row.object_evidence) { lineText(metaBox, '物体线索（未核实）', row.object_evidence); hasMeta = true; }
+    if ('person_id' in row) { lineText(metaBox, '台词归属', speakerLabel(row)); hasMeta = true; }
     if (row.voice_reference) {
       const r = row.voice_reference;
-      lineText(metaBox, '音色参考', `${r.line_id} · ${((r.end_ms - r.start_ms) / 1000).toFixed(1)} 秒原声`);
+      lineText(metaBox, '音色参考', `${r.line_id} · ${((r.duration_ms ?? (r.end_ms - r.start_ms)) / 1000).toFixed(1)} 秒原声`);
       hasMeta = true;
     }
     if (row.intonation) {
@@ -753,7 +758,7 @@ function selectLine(row, seek = false) {
     textBox.append(element('h3', '配音对照'));
     lineText(textBox, '原句台词', row.text_asr);
     lineText(textBox, '字幕定稿', row.multimodal);
-    if (row.voice_mode === 'preset_insufficient_reference') lineText(textBox, '音色', '参考人声不足，使用目标语预设音色');
+    if (row.voice_mode === 'preset_insufficient_reference') lineText(textBox, '音色', ('person_id' in row && row.person_id == null) ? '人物归属待确认，此句使用预设音色' : '该角色的清晰参考人声不足，此句使用预设音色');
     if (row.dub_script && row.dub_script !== row.multimodal) lineText(textBox, '精简配音稿', row.dub_script);
     if (row.tts_text) lineText(textBox, '合成读音', row.tts_text);
     if (hasMeta) grid.append(metaBox);
@@ -885,7 +890,7 @@ function captionTrack(video, track, rows, condition, realtime, offset = 0, enabl
     const original = realtime ? row.text_asr : row.text.text_asr;
     const translation = realtime ? (condition === 'quick' ? row.quick : row.multimodal || row.quick) : row.outputs[condition]?.text;
     if (end <= start || !translation) continue;
-    const label = speakerLabel(speakerRow(run, row));
+    const label = speakerLabel('person_id' in row ? row : speakerRow(run, row));
     const text = `${label ? `[${label}] ` : ''}${original}\n${translation}`.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
     track.addCue(new VTTCue(Math.max(0, start - offset) / 1000, (end - offset) / 1000, text));
   }
@@ -959,10 +964,15 @@ function showDub() {
   }
   const redubBtn = $('redub-btn');
   if (redubBtn) redubBtn.hidden = !(ready && dubbingAvailable && active?.can_dub && !busy);
-  $('dub-status').hidden = !busy && dub?.status !== 'failed' && !dub?.last_error;
+  const roleDub = ready && dub.voice_profile === 'face_clone';
+  $('dub-status').hidden = !roleDub && !busy && dub?.status !== 'failed' && !dub?.last_error;
   $('dub-status').textContent = busy && dub.total
     ? `${dub.message}（${dub.completed}/${dub.total} 句）`
     : dub?.last_error || dub?.message || '正在准备配音';
+  if (roleDub && !dub.last_error) {
+    const cloned = dub.lines.filter(row => row.voice_mode === 'clone').length;
+    $('dub-status').textContent = `按人物复刻 ${cloned}/${dub.lines.length} 句，预设配音 ${dub.lines.length - cloned} 句`;
+  }
   $('dub-progress').hidden = !busy;
   setProgressValue($('dub-progress'), dub?.completed, dub?.total);
   $('replay-condition').hidden = !active || (active.kind === 'realtime' && !active.download.quick) || Boolean(selectedDub());
@@ -971,13 +981,23 @@ async function updateDub(id) {
   const dub = await readServerStatus(`/api/runs/${id}/dub`);
   if (!dub) return null;
   const run = runs.find(item => item.id === id);
-  if (run) run.dub = dub;
+  if (run) {
+    run.dub = dub;
+    if (dub.status === 'complete' && dub.voice_profile === 'face_clone') {
+      const analysis = await readServerStatus(`/api/runs/${id}/speakers`);
+      if (analysis?.status === 'complete') run.speaker_analysis = analysis;
+    }
+  }
   if (active?.id === id) {
     if (dub.status === 'complete') {
+      const video = $('replay-video');
+      if (mediaLoads.get(video)?.source.startsWith(dub.video)) clearMedia(video);
       $('replay-version').value = 'dub';
       replayClip = null;
       $('full-video').hidden = true;
       updateDownload();
+      showSpeakers();
+      renderReplayLines();
       if (currentTab === 'replay') void loadReplay();
     }
     showDub();
@@ -1012,18 +1032,19 @@ function showSpeakers() {
     Object.values(analysis.lines).some(row => row.speaker_ids.length === 1 && row.speech_ms && !row.tone);
   $('speaker-panel').hidden = !analysis && !(speakerAnalysisAvailable && active?.can_analyze_speakers);
   const button = $('analyze-speakers');
-  button.hidden = (done && !canAddTone) || !speakerAnalysisAvailable || !active?.can_analyze_speakers;
+  const needsFaceLabels = done && faceIdentityAvailable && !analysis.face_identity;
+  button.hidden = (done && !canAddTone && !needsFaceLabels) || !speakerAnalysisAvailable || !active?.can_analyze_speakers;
   button.disabled = busy;
-  button.textContent = canAddTone ? '补充模型语气' : analysis?.status === 'failed' ? '重试人物分析' : '分析人物和语气';
+  button.textContent = needsFaceLabels ? '重新识别画面人物' : canAddTone ? '补充模型语气' : analysis?.status === 'failed' ? '重试人物分析' : '分析人物和语气';
   $('speaker-tone-option').hidden = done || busy;
   $('speaker-progress').hidden = !busy;
   setProgressValue($('speaker-progress'), analysis?.completed, analysis?.total);
   const status = $('speaker-status');
   status.hidden = !analysis;
   if (done) {
-    const uncertain = Object.values(analysis.lines).filter(row => row.speaker_ids.length !== 1).length;
+    const uncertain = Object.values(analysis.lines).filter(row => analysis.face_identity ? row.person_id == null : row.speaker_ids.length !== 1).length;
     status.textContent = [
-      `已区分 ${analysis.speakers.length} 位说话人`,
+      `已区分 ${analysis.speakers.length} 位${analysis.face_identity ? '发言人物' : '说话人'}`,
       analysis.devices?.voice || '',
       uncertain ? `${uncertain} 句待确认` : '',
       analysis.model_tone ? `模型语气 ${analysis.model_tone.labeled}/${analysis.model_tone.eligible} 句` : '',
@@ -1035,7 +1056,7 @@ function showSpeakers() {
   }
   const summary = $('speaker-summary');
   summary.replaceChildren(...(analysis?.speakers || []).map(person => element('li',
-    [`说话人 ${person.id} · ${person.lines} 句`, person.face_lines ? `口型匹配 ${person.face_lines} 句` : '',
+    [`${analysis.face_identity ? '人物' : '说话人'} ${person.id} · ${person.lines} 句`, person.face_lines ? `口型匹配 ${person.face_lines} 句` : '',
       person.typical_f0_hz ? `${person.typical_f0_hz} Hz` : ''].filter(Boolean).join(' · '))));
   summary.hidden = !analysis?.speakers?.length;
   const download = $('speaker-download');
@@ -1089,7 +1110,7 @@ function renderReplayLines() {
     const start = dub || realtime ? row.start_ms : row.utterance.t_start_abs_ms;
     const text = dub || realtime ? row.text_asr : row.text.text_asr;
     const translation = dub || realtime ? (condition === 'quick' && !dub ? row.quick : row.multimodal || row.quick) : row.outputs[condition]?.text;
-    const spk = dub ? null : speakerRow(active, row);
+    const spk = dub ? ('person_id' in row ? row : null) : speakerRow(active, row);
     const label = speakerLabel(spk);
 
     const head = element('div', null, 'row-head');
@@ -1147,11 +1168,12 @@ function syncVideoHud(video, hud, toggleEl, checkEl, run, offsetMs = 0) {
   let faces = visionSnap?.faces ? [...visionSnap.faces] : [];
   const timeline = run.speaker_analysis?.face_timeline || [];
   if (timeline.length) {
+    if (run.speaker_analysis?.face_identity) faces = [];
     let best = null;
-    let bestDiff = 450;
+    let bestDiff = 250;
     for (const entry of timeline) {
-      const diff = Math.abs(entry.t_ms - nowMs);
-      if (diff <= bestDiff) {
+      const diff = nowMs - entry.t_ms;
+      if (diff >= 0 && diff < bestDiff) {
         best = entry;
         bestDiff = diff;
       }
@@ -1163,18 +1185,13 @@ function syncVideoHud(video, hud, toggleEl, checkEl, run, offsetMs = 0) {
         return s <= nowMs && nowMs <= e;
       });
       const spk = activeLine ? speakerRow(run, activeLine) : null;
-      const activeSide = spk?.face?.side;
-      const activeId = spk?.speaker_ids?.length === 1 ? spk.speaker_ids[0] : null;
-      faces = best.faces.map(f => {
-        const cx = (f.bbox[0] + f.bbox[2]) / 2;
-        const side = cx < 0.38 ? 'left' : cx > 0.62 ? 'right' : 'center';
-        const isSpeaking = Boolean(activeLine && activeSide && side === activeSide);
-        return {
-          ...f,
-          id: isSpeaking && activeId != null ? activeId : f.id,
-          speaking: isSpeaking,
-        };
-      });
+      const identity = run.speaker_analysis?.face_identity;
+      faces = best.faces.map(f => ({
+        ...f,
+        label: identity ? `人物 ${f.id}` : `检测框 ${f.id}`,
+        speaking: identity ? spk?.person_source === 'lip_sync' && spk.person_id === f.id
+                           : spk?.face?.track_id === f.id,
+      }));
     }
   } else if (!faces.length && run.speaker_analysis?.lines) {
     const activeLine = (run.lines || []).find(row => {
@@ -2125,7 +2142,9 @@ async function initialize() {
   $('analyze-speakers').onclick = async () => {
     const run = active;
     if (!run || run.speaker_analysis?.status === 'running') return;
-    const modelTone = run.speaker_analysis?.status === 'complete' || $('speaker-tone-model').checked;
+    const previous = run.speaker_analysis;
+    const modelTone = previous?.status === 'complete'
+      ? !(faceIdentityAvailable && !previous.face_identity) : $('speaker-tone-model').checked;
     run.speaker_analysis = {status:'running', message:'正在提交人物分析'};
     showSpeakers();
     try {
@@ -2191,9 +2210,11 @@ async function initialize() {
   if (!config.runs) {
     const options = await fetch('/api/options').then(response => response.json());
     dubbingAvailable = options.dubbing;
-    const voiceLabels = {preset: '百炼 · 自然配音（仅发送译文与语气）', clone: '百炼 · 复刻角色声音（上传授权原声片段）', cosyvoice2: '本机 · CosyVoice2 原声音色'};
+    faceIdentityAvailable = Boolean(options.faceIdentity);
+    const voiceLabels = {face_clone: '百炼 · 按画面人物复刻（上传授权原声片段）', preset: '百炼 · 自然配音（仅发送译文与语气）', clone: '百炼 · 按声音分组复刻（上传授权原声片段）', cosyvoice2: '本机 · CosyVoice2 原声音色'};
     for (const id of ['upload-dub-voice', 'replay-dub-voice']) {
       $(id).replaceChildren(...(options.dubProfiles || []).map(key => option(key, voiceLabels[key] || key)));
+      if (options.dubProfiles?.includes('face_clone')) $(id).value = 'face_clone';
     }
     qwenAsrAvailable = options.qwenAsr;
     fileAsrModel = options.fileAsrModel;

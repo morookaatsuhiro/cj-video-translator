@@ -393,3 +393,97 @@ def test_cloud_reference_joins_only_adjacent_confirmed_turns():
     }
     ref = dubbing.cloud_voice_references(rows, 14000, Settings.load().values["tts"])
     assert ref == {1: {"line_id": "a", "start_ms": 0, "end_ms": 6000}}
+
+
+def test_face_references_join_disjoint_clean_turns_without_the_other_voice():
+    def turn(start, end, person, source="lip_sync"):
+        return {
+            "start_ms": start,
+            "end_ms": end,
+            "person_id": person,
+            "person_source": source,
+            "speaker_ids": [0],
+            "speech_ms": end - start - 100,
+        }
+
+    rows = {
+        "a": turn(0, 3000, 1),
+        "b": turn(3000, 6000, 2),
+        "c": turn(6000, 9100, 1),
+        "d": turn(9100, 12500, 2),
+        "off": turn(12500, 18000, 1, "linked_voice"),
+        "overlap": turn(18000, 26000, 1),
+        "interruption": turn(20000, 23000, 2),
+        "short": turn(26000, 28400, 3),
+        "uncertain": turn(28400, 35000, None, "unconfirmed"),
+    }
+    refs = dubbing.face_voice_references(rows, 35000, Settings.load().values["tts"])
+    assert set(refs) == {1, 2}
+    assert [s["line_id"] for s in refs[1]["segments"]] == ["a", "c"]
+    assert [s["line_id"] for s in refs[2]["segments"]] == ["b", "d"]
+    assert refs[1]["duration_ms"] == 6100 and refs[2]["duration_ms"] == 6400
+
+
+def test_face_dub_uses_distinct_reference_audio_and_exports_person_captions(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from cjvmt.speaker_worker import FACE_IDENTITY
+
+    settings = replace(Settings.load(), dub_voice="face_clone")
+    media = tmp_path / "media"
+    media.mkdir()
+    ffmpeg(
+        settings,
+        ["-f", "lavfi", "-i", "color=s=160x90:d=14", "-f", "lavfi", "-i", "sine=d=14", str(media / "source.mp4")],
+    )
+    rows, labels, waveform = [], {}, []
+    for i, person in enumerate([1, 2, 1, 2, None]):
+        start, end = i * 3000, min(i * 3000 + 3000, 14000)
+        key = f"L{i}"
+        rows.append(
+            dict(
+                line_id=key,
+                start_ms=start,
+                end_ms=end,
+                text_asr="どうぞ。",
+                multimodal="请进。",
+                observation={"tone": "平静"},
+            )
+        )
+        labels[key] = dict(
+            start_ms=start,
+            end_ms=end,
+            speaker_ids=[0],
+            speech_ms=end - start - 50,
+            person_id=person,
+            person_source="lip_sync" if person else "unconfirmed",
+        )
+        waveform.append(np.full((end - start) * 16, (person or 3) * 800, dtype="<i2"))
+    write_wav(media / "audio.wav", np.concatenate(waveform), 16000)
+    write_jsonl(tmp_path / "session/session.jsonl", rows)
+    write_json(tmp_path / "speakers.json", dict(status="complete", face_identity=FACE_IDENTITY, lines=labels))
+
+    class FakeService:
+        def synthesize(self, settings, work, requests, log, progress):
+            for req, person in zip(requests, [1, 2, 1, 2, None], strict=True):
+                assert req["clone_eligible"] == (person is not None)
+                if person:
+                    signal, rate = read_wav(Path(req["reference"]))
+                    assert set(np.unique(signal)) == {person * 800} and len(signal) == 6 * rate
+                    assert req["reference_info"]["person_id"] == person
+                req["voice_mode"] = "clone" if person else "preset_insufficient_reference"
+                write_wav(Path(req["output"]), (4000 * np.sin(np.arange(24000) * 0.1)).astype("<i2"), 24000)
+
+    monkeypatch.setattr(dubbing, "BailianTTS", lambda *args: nullcontext(FakeService()))
+    result = dubbing.generate_dub(
+        tmp_path, {"kind": "realtime", "direction": "ja2zh"}, settings, None, lambda: None, lambda _: None
+    )
+    assert [row["person_id"] for row in result["lines"]] == [1, 2, 1, 2, None]
+    assert "[人物待确认]" in (media / "dub.srt").read_text()
+    import subprocess
+
+    subtitles = subprocess.check_output(
+        ["ffmpeg", "-v", "error", "-i", str(media / "dub.mp4"), "-map", "0:s:0", "-f", "srt", "-"]
+    ).decode()
+    assert subtitles.count("[人物 1]") == 2 and subtitles.count("[人物 2]") == 2 and "[人物待确认]" in subtitles

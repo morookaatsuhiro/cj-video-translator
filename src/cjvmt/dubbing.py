@@ -22,12 +22,13 @@ import numpy as np
 
 from cjvmt.asr import NUMBER, revise_lines
 from cjvmt.backends import Request
-from cjvmt.bailian_tts import BailianTTS, credentials
+from cjvmt.bailian_tts import CLONE_PROFILES, CLOUD_PROFILES, BailianTTS, credentials
 from cjvmt.clip import read_wav, write_wav
 from cjvmt.config import Settings
 from cjvmt.media import ffmpeg, probe, video_encode
 from cjvmt.pipeline import subtitle
 from cjvmt.segment import split_sentences
+from cjvmt.speaker_worker import FACE_IDENTITY
 from cjvmt.store import read_json, read_jsonl, write_json, write_text
 from cjvmt.translate import Translator, model_json_object
 
@@ -295,7 +296,7 @@ def runtime(settings: Settings) -> tuple[Path, Path, Path]:
 
 
 def enabled(settings: Settings) -> bool:
-    if settings.dub_voice in {"preset", "clone"}:
+    if settings.dub_voice in CLOUD_PROFILES:
         return settings.values["tts"]["enabled"] and bool(credentials(settings))
     python, repo, model = runtime(settings)
     weights = ("cosyvoice2.yaml", "llm.pt", "flow.pt", "hift.pt", "speech_tokenizer_v2.onnx", "campplus.onnx")
@@ -417,6 +418,55 @@ def cloud_voice_references(annotations: dict, duration_ms: int, opts: dict) -> d
                 ranks[speaker] = rank
                 selected[speaker] = {"line_id": first, "start_ms": begin, "end_ms": clipped_end}
     return selected
+
+
+def face_voice_references(annotations: dict, duration_ms: int, opts: dict) -> dict:
+    """Build one reference per visible speaker, excluding overlapping and unverified turns."""
+    minimum = round(opts["cloud_min_reference_sec"] * 1000)
+    maximum = round(opts["ref_audio_max_sec"] * 1000)
+    ordered = sorted(annotations.items(), key=lambda item: item[1]["start_ms"])
+    by_person = {}
+    previous_end = 0
+    for index, (key, row) in enumerate(ordered):
+        start, end = row["start_ms"], row["end_ms"]
+        next_start = ordered[index + 1][1]["start_ms"] if index + 1 < len(ordered) else duration_ms
+        overlaps = start < previous_end or end > next_start
+        previous_end = max(previous_end, end)
+        person = row.get("person_id")
+        speech = row.get("speech_ms", 0)
+        if overlaps or row.get("person_source") != "lip_sync" or person is None or len(row.get("speaker_ids", [])) != 1:
+            continue
+        if 0 <= start < end <= duration_ms and 550 <= speech <= end - start:
+            by_person.setdefault(person, []).append((key, start, end, speech))
+    selected = {}
+    for person, turns in by_person.items():
+        parts = []
+        length = voiced = 0
+        for key, start, end, speech in sorted(turns, key=lambda turn: -turn[3] / (turn[2] - turn[1])):
+            size = min(end - start, maximum - length)
+            usable = speech - (end - start - size)
+            if usable < 550:
+                continue
+            parts.append({"line_id": key, "start_ms": start, "end_ms": start + size})
+            voiced += usable
+            length += size
+            if voiced >= min(maximum, max(minimum, 8000)):
+                break
+        if voiced >= minimum:
+            parts.sort(key=lambda part: part["start_ms"])
+            selected[person] = {
+                **parts[0],
+                "end_ms": parts[-1]["end_ms"],
+                "segments": parts,
+                "duration_ms": length,
+                "person_id": person,
+            }
+    return selected
+
+
+def person_caption(row: dict) -> str:
+    person = row.get("person_id")
+    return f"[人物 {person}] " if person is not None else "[人物待确认] "
 
 
 def duration_hint(direction: str, slot_ms: int) -> str:
@@ -594,7 +644,7 @@ def spoken_draft(text: str, source: str, language: str, settings: Settings) -> s
     if readings:
         pattern = "|".join(re.escape(word) for word in sorted(readings, key=len, reverse=True))
         text = re.sub(pattern, lambda match: readings[match[0]], text)
-    return text if settings.dub_voice in {"preset", "clone"} else japanese_to_kana(text)
+    return text if settings.dub_voice in CLOUD_PROFILES else japanese_to_kana(text)
 
 
 def valid_dub_language(text: str, language: str, terms: list[str]) -> bool:
@@ -757,13 +807,13 @@ def generate_dub(
     source = run / "media/source.mp4"
     original = run / "media/audio.wav"
     samples, source_rate = read_wav(original)
-    if not samples.any() and settings.dub_voice not in {"preset", "clone"}:
+    if not samples.any() and settings.dub_voice not in CLOUD_PROFILES:
         raise ValueError("原视频没有可用的人声参考。")
     source_info = probe(source, settings)
     duration = source_info["duration_ms"]
     opts = settings.values["tts"]
     rate = opts["sample_rate"]
-    cloud = settings.dub_voice in {"preset", "clone"}
+    cloud = settings.dub_voice in CLOUD_PROFILES
     intonation = not cloud and opts.get("intonation", {}).get("enabled", False)
     language, language_name = TARGET[manifest["direction"]]
     direction = manifest["direction"]
@@ -799,11 +849,15 @@ def generate_dub(
     speaker_file = run / "speakers.json"
     speaker_data = read_json(speaker_file) if speaker_file.is_file() else {}
     annotations = speaker_data.get("lines", {}) if speaker_data.get("status") == "complete" else {}
-    clone_refs = (
-        cloud_voice_references(annotations, round(len(samples) * 1000 / source_rate), opts)
-        if settings.dub_voice == "clone"
-        else {}
-    )
+    face_clone = settings.dub_voice == "face_clone"
+    source_ms = round(len(samples) * 1000 / source_rate)
+    clone_refs = {}
+    if face_clone:
+        if speaker_data.get("face_identity") != FACE_IDENTITY:
+            raise ValueError("人物识别尚未完成，请先重新分析人物。")
+        clone_refs = face_voice_references(annotations, source_ms, opts)
+    elif settings.dub_voice == "clone":
+        clone_refs = cloud_voice_references(annotations, source_ms, opts)
     with TemporaryDirectory(dir=run) as temporary:
         work = Path(temporary)
         requests = []
@@ -813,15 +867,24 @@ def generate_dub(
         need_scene = bool(source_info["width"] and settings.values["prompt_modes"].get("object_grounding", False))
         for index, row in enumerate(lines):
             reference = reference_info = None
-            if settings.dub_voice == "clone":
+            if settings.dub_voice in CLONE_PROFILES:
                 group = annotations.get(row["line_id"], {})
                 same_turn = (group.get("start_ms"), group.get("end_ms")) == (row["start_ms"], row["end_ms"])
                 ids = group.get("speaker_ids", [])
-                info = clone_refs.get(ids[0]) if same_turn and len(ids) == 1 else None
+                owner = group.get("person_id") if face_clone else next(iter(ids), None)
+                info = clone_refs.get(owner) if same_turn and len(ids) == 1 else None
+                if face_clone:
+                    row["person_id"] = owner if same_turn else None
+                    row["person_source"] = group.get("person_source", "unconfirmed") if same_turn else "unconfirmed"
                 if info:
-                    reference = work / f"ref-{info['start_ms']}-{info['end_ms']}.wav"
+                    reference = work / f"ref-{owner}-{info['start_ms']}-{info['end_ms']}.wav"
                     if not reference.exists():
-                        voice = sentence_audio(samples, source_rate, info["start_ms"], info["end_ms"])
+                        voice = np.concatenate(
+                            [
+                                sentence_audio(samples, source_rate, part["start_ms"], part["end_ms"])
+                                for part in info.get("segments", [info])
+                            ]
+                        )
                         if voice.any():
                             write_wav(reference, voice, source_rate)
                     if reference.exists():
@@ -958,7 +1021,7 @@ def generate_dub(
                 {
                     "text": spoken_text,
                     "language": language,
-                    "clone_eligible": settings.dub_voice == "clone" and bool(item["reference_info"]),
+                    "clone_eligible": settings.dub_voice in CLONE_PROFILES and bool(item["reference_info"]),
                     "instruction": voice_instructions(settings, language_name, item["observation"], tts_speed),
                     "reference": str(item["reference"]) if item["reference"] else None,
                     "reference_info": item["reference_info"],
@@ -1083,6 +1146,7 @@ def generate_dub(
                     **({"first_tts_ms": row["first_tts_ms"]} if "first_tts_ms" in row else {}),
                     **({"tts_text": row["tts_text"]} if row.get("tts_text") != row["translation"] else {}),
                     **({"voice_reference": request["reference_info"]} if request.get("reference_info") else {}),
+                    **({k: row[k] for k in ("person_id", "person_source")} if face_clone else {}),
                     **({k: request[k] for k in ("voice_mode", "preset_speaker") if k in request}),
                     **(
                         {"object_evidence": row["observation"]["object_evidence"]}
@@ -1128,6 +1192,19 @@ def generate_dub(
         ]
         if padding:
             filters.insert(0, f"tpad=stop_mode=clone:stop_duration={padding:.3f}")
+        srt = subtitle(
+            [
+                {
+                    "utterance": {"t_start_abs_ms": row["start_ms"], "t_end_abs_ms": row["end_ms"]},
+                    "text": {"text_asr": (person_caption(row) if face_clone else "") + row["text_asr"]},
+                    "outputs": {"final": {"text": row["multimodal"]}},
+                }
+                for row in captions
+            ],
+            "final",
+        )
+        srt_path = work / "dub.srt"
+        write_text(srt_path, srt)
         ffmpeg(
             settings,
             [
@@ -1135,12 +1212,18 @@ def generate_dub(
                 str(source),
                 "-i",
                 str(wav),
+                *(["-i", str(srt_path)] if face_clone else []),
                 "-map",
                 "0:v:0",
                 "-map",
                 "1:a:0",
                 "-map",
                 "0:a:0?",
+                *(
+                    ["-map", "2:s:0", "-c:s", "mov_text", "-metadata:s:s:0", "handler_name=人物双语字幕"]
+                    if face_clone
+                    else []
+                ),
                 "-vf",
                 ",".join(filters),
                 *video_encode(),
@@ -1161,18 +1244,7 @@ def generate_dub(
                 str(video),
             ],
         )
-        srt = subtitle(
-            [
-                {
-                    "utterance": {"t_start_abs_ms": row["start_ms"], "t_end_abs_ms": row["end_ms"]},
-                    "text": {"text_asr": row["text_asr"]},
-                    "outputs": {"final": {"text": row["multimodal"]}},
-                }
-                for row in captions
-            ],
-            "final",
-        )
-        write_text(run / "media/dub.srt", srt)
+        srt_path.replace(run / "media/dub.srt")
         # Keep dubbed audio inside dub.mp4 (AAC) and drop redundant uncompressed dub.wav to save disk space.
         (run / "media/dub.wav").unlink(missing_ok=True)
         (run / "media/dub.webm").unlink(missing_ok=True)

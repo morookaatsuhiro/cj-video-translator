@@ -16,14 +16,14 @@
 | 看画面、听语气后修订译文 | `qwen3.5-omni-plus` 处理声音、抽样画面和上下文 |
 | 纯文本辅助任务 | `qwen3.7-plus` 核对精简口播稿等文本 |
 | 摄像头单帧画面理解 | `qwen3.7-plus` 处理图像，人物定位另用 YuNet 和 MediaPipe |
-| 人物与声音分析 | 优先复用 Filetrans 的说话人编号，可选本地 WORLD 基频、YuNet 和 MediaPipe 口型；纯本地后端使用 CAMPPlus |
+| 人物与声音分析 | 优先复用 Filetrans 的说话人编号，本机用 YuNet、SFace 和 MediaPipe 关联跨镜头人物和口型，WORLD 测基频；纯本地后端使用 CAMPPlus |
 | 视频译制配音 | `qwen-audio-3.1-tts-plus` 合成中文或日语，FFmpeg 对齐、混音和封装双音轨 |
 | 低延迟同声传译 | `qwen3.8-livetranslate-flash-realtime` 通过实时接口返回字幕和声音 |
 | 课程实验与评测 | 既有本地模型配置和历史报告见项目架构文档；WMT 评分用 chrF 和可选的 COMET |
 
 “极速全速处理”和离线文件模式会将单声道音频上传百炼临时存储，提交异步识别任务。临时文件 URL 的官方有效期为 48 小时。程序只保存转写、说话人和时间数据。角色复刻复用同一份识别结果，重叠或无法归属的片段不作为参考。没有本地人物分析环境时仍能使用云端角色分组。语种设为自动时，程序取已定位的人声判断语向。[Filetrans 接口](https://help.aliyun.com/zh/model-studio/qwen-audio-asr-filetrans-http-api) · [临时文件上传说明](https://help.aliyun.com/zh/model-studio/get-temporary-file-url)
 
-上传视频时，在「同时生成 AI 配音」下选择声音。日译中默认使用百炼普通话预设。选「复刻角色声音」时，系统按说话人标注从已授权的视频中选取连续、同一人的参考片段。每个角色在本次任务中共用一个临时音色，配音结束后删除。缺少足够参考的句子使用目标语预设，回放逐句详情会标明。回放页也可以为已有的上传会话重新生成配音。
+上传视频时，在「同时生成 AI 配音」下选择声音。本机网页默认「按画面人物复刻」，用视频内的人脸编号、口型与声音定位每句台词，从同一人物的授权原声中选取至少 5 秒有效发声。短句可以跨镜头拼接，参考音频会跳过其他人的台词。每个人物共用一个临时音色，配音结束后删除。人物未确定或参考不足的句子使用目标语预设，回放页显示对应句数与原因。下载的 MP4 含可选人物双语字幕轨。画外旁白可选「按声音分组复刻」，也可直接选自然配音。旧会话可以在回放页用所选声音重新配音。
 
 普通话配音会检查初稿及精简稿中的日语假名，并保留术语表明确指定的日文名称。默认使用模型的目标语韵律，优先借用相邻停顿，原生语速与后期变速合计控制在 0.90–1.10 倍。视频尾部允许延长，以容纳完整台词。
 
@@ -77,7 +77,7 @@ make demo-package
 make demo
 ```
 
-直接用浏览器打开 `reports/html/index.html`，也可解压 `reports/html/cj-vmt-offline.zip` 后打开 `index.html`。选择字幕条件会同时更新播放器中的双语字幕和 SRT 下载。离线首页的「课程材料」可打开报告、图表和演示录屏。回放和 Mock 冒烟均可在 CPU 上运行，Mock 结果有明确标识。
+运行 `make smoke` 后可用浏览器打开 `reports/html/index.html`。运行 `make demo-package` 后也可解压 `reports/html/cj-vmt-offline.zip` 后打开 `index.html`。选择字幕条件会同时更新播放器中的双语字幕和 SRT 下载。离线首页的「课程材料」可打开报告、图表和演示录屏。回放和 Mock 冒烟均可在 CPU 上运行，Mock 结果有明确标识。
 
 ## 真实推理
 
@@ -145,6 +145,6 @@ cjvmt wmt run --set wmt26 --prepared results/PREPARE_RUN \
 - 模拟直播在对应目录的 `session/` 保存逐句记录、音画输入、延迟 CSV、最终 SRT 和快译 SRT。 `manifest.json` 还记录了播放前的媒体和模型准备时间。
 - 生成配音后，结果目录中的 `media/dub.mp4` 和 `media/dub.srt` 对应配音视频与对齐字幕。`dubbing.json` 记录状态，`dubbing.log` 记录合成过程。
 - 验收证据见 [进度记录](reports/progress.md)，实测结果和局限见 [课程报告](reports/final_report.md)，课堂操作见 [演示脚本](docs/demo_script.md)。
-- GitHub 上传范围、目录说明和当前磁盘规模见 [上传清单](docs/github_upload.md)。
+- 本机清理前后的占用、测试实例清单、历史文档摘要和 GitHub 提交范围见[项目清理记录](docs/cleanup.md)。
 
 语气标签属于未核实的模型观察。翻译差异只表示输出发生变化。语气最小对仍待已授权的录制素材。摄像头直播已用 Chromium 的测试输入验证，课堂设备待现场彩排。百炼 API 模式的模型分工见上文。

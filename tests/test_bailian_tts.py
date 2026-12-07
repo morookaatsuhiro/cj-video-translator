@@ -19,7 +19,8 @@ def cloud_settings(monkeypatch):
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_cloud_enrolls_once_and_releases_on_exit(tmp_path, cloud_settings, fail):
+@pytest.mark.parametrize("profile", ["clone", "face_clone"])
+def test_cloud_enrolls_once_and_releases_on_exit(tmp_path, cloud_settings, fail, profile):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
         wav.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
@@ -52,7 +53,7 @@ def test_cloud_enrolls_once_and_releases_on_exit(tmp_path, cloud_settings, fail)
         }
         return httpx.Response(200, json={"output": out[action]})
 
-    settings = replace(cloud_settings, dub_voice="clone")
+    settings = replace(cloud_settings, dub_voice=profile)
     lines = [
         {
             "language": "zh",
@@ -60,7 +61,12 @@ def test_cloud_enrolls_once_and_releases_on_exit(tmp_path, cloud_settings, fail)
             "instruction": "普通话",
             "reference": str(ref_path),
             "clone_eligible": True,
-            "reference_info": {"line_id": "L1", "start_ms": 0, "end_ms": 6000},
+            "reference_info": {
+                "line_id": "L1",
+                "start_ms": 0,
+                "end_ms": 6000,
+                **({"person_id": 1} if profile == "face_clone" else {}),
+            },
             "output": str(tmp_path / f"{i}.wav"),
         }
         for i in range(2)

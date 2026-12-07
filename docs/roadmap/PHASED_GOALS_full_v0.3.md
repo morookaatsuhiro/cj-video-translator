@@ -3,7 +3,7 @@
 > **存档说明（2026-11-24）**：这是数据集完整建设计划（v0.3），结课后继续用。现在根目录的 `AGENTS.md`、`GOALS.md` 是结课冲刺版（MVP）。
 > 恢复方法见 `docs/roadmap/README.md`。本文件里提到的 `AGENTS.md`、`PHASED_GOALS.md`、`docs/HUMAN_TASKS.md`，指的是本目录下对应的 `*_full_v0.3.md`。
 
-> v0.3 | 2026-11-16 | 上一版存档：`docs/archive/PHASED_GOALS_v0.2.md`  
+> v0.3 | 2026-11-16 | [v0.2 原文](https://github.com/morookaatsuhiro/cj-video-translator/blob/308645e019ab29c7bb4a2aaf8a255e157f00ec29/docs/archive/PHASED_GOALS_v0.2.md)
 > 当前阶段：**P0（未开始）**。下文的数量和指标都是目标，不代表已经完成。  
 > 配套：`AGENTS.md`（规则）、`docs/spec/`（详细规范）、`configs/`（阈值、模型、提示词）。  
 > 阅读方法：只读“怎么用”、总表和当前阶段那一节。
@@ -476,4 +476,4 @@ P0 不下载模型和数据，不调用付费 API，不启动 GPU 任务。
 
 ## F. 参考资料
 
-论文和数据集的链接见 `docs/review_2026-11-16.md` 和 `docs/review_2026-11-16_round2.md`；模型和工具的许可见 `docs/spec/06_compliance.md` §4。文献里的语向、发布状态和权利限制与本项目不一定相同，使用前先核实。
+[两轮审查原文](../cleanup.md#历史文档摘要)保留了论文和数据集的链接。模型和工具的许可见 `docs/spec/06_compliance.md` §4。文献里的语向、发布状态和权利限制与本项目不一定相同，使用前先核实。

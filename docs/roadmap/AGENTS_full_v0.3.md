@@ -3,7 +3,7 @@
 > **存档说明（2026-11-24）**：这是数据集完整建设计划（v0.3），结课后继续用。现在根目录的 `AGENTS.md`、`GOALS.md` 是结课冲刺版（MVP）。
 > 恢复方法见 `docs/roadmap/README.md`。本文件里提到的 `AGENTS.md`、`PHASED_GOALS.md`、`docs/HUMAN_TASKS.md`，指的是本目录下对应的 `*_full_v0.3.md`。
 
-> v0.3 | 2026-11-16 | 上一版存档：`docs/archive/AGENTS_v0.2.md`  
+> v0.3 | 2026-11-16 | [v0.2 原文](https://github.com/morookaatsuhiro/cj-video-translator/blob/308645e019ab29c7bb4a2aaf8a255e157f00ec29/docs/archive/AGENTS_v0.2.md)
 > **本文件必须小于 32 KiB。** Codex 默认只读取这么多，超出的部分会被静默丢掉；`make check` 会检查。细节放在 `docs/spec/`，按 §2 的表按需阅读。  
 > 这是工作指令，不代表已有数据、模型、GPU 或实验结果。状态以仓库里的文件和运行记录为准。
 
@@ -55,7 +55,7 @@
 | `docs/HUMAN_TASKS.md` | 需要研究者做的事（H1–H6 及新增项） | 每次会话 |
 | `docs/decision_log.md` | 阈值、模型、规则的每次变更 | 改任何默认值之前和之后 |
 | `reports/progress.md` | 进度记录和看板 | 每次会话 |
-| `docs/review_2026-11-16*.md` | 两轮审查：为什么这样设计 | 对规则有疑问时 |
+| [两轮审查摘要与原文](../cleanup.md#历史文档摘要) | 两轮审查：为什么这样设计 | 对规则有疑问时 |
 
 规范之间有冲突时：`configs/` 的数值优先于文档里的数值；`docs/spec/` 优先于本文件的摘要；发现冲突要在 `decision_log.md` 记一条并修正文档。
 

@@ -11,6 +11,7 @@ from tempfile import NamedTemporaryFile
 from threading import Event, Lock, Semaphore, Thread
 
 from cjvmt import speakers
+from cjvmt.bailian_tts import CLONE_PROFILES
 from cjvmt.config import Settings, file_hash, parse_glossary
 from cjvmt.dubbing import (
     can_keep_resident,
@@ -507,6 +508,8 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
         choices = []
         if backend_name == "openai_compat" and enabled(replace(settings, dub_voice="preset")):
             choices.extend(["preset", "clone"])
+            if speakers.face_identity_available(settings):
+                choices.append("face_clone")
         if backend_name != "mock" and enabled(replace(settings, dub_voice="cosyvoice2")):
             choices.append("cosyvoice2")
         return choices
@@ -543,17 +546,18 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
                 raise ValueError("此会话没有可配音的自录或授权素材。")
             eng = get_engine()
             rec = get_recognizer()
-            file_asr = file_recognizer() if profile == "clone" else None
-            if profile == "clone" and (file_asr or speakers.available(settings)):
+            file_asr = file_recognizer() if profile in CLONE_PROFILES else None
+            if profile in CLONE_PROFILES and (file_asr or speakers.available(settings)):
                 result_path = run / speakers.RESULT
                 with vision_lock:
-                    if not result_path.is_file() or (
-                        file_asr and read_json(result_path).get("devices", {}).get("voice") != file_asr.file_model
-                    ):
+                    existing = read_json(result_path) if result_path.is_file() else {}
+                    if not speakers.analysis_current(existing, file_asr, require_faces=profile == "face_clone"):
                         update("正在为同一说话人选择音色参考")
                         try:
                             write_json(result_path, speakers.analyze(run, manifest, settings, file_asr))
                         except (RuntimeError, ValueError, OSError, subprocess.SubprocessError):
+                            if profile == "face_clone":
+                                raise
                             # Unconfirmed speakers use a preset. Do not send an uncertain reference.
                             pass
                         finally:
@@ -616,7 +620,7 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
     @app.get("/api/runs/{run_id}/speakers")
     def speaker_status(run_id: str):
         result = speaker_data(find_run(run_id)) or {"status": "idle"}
-        if result["status"] == "running" and run_id not in speaker_runs:
+        if result["status"] == "running" and run_id not in speaker_runs and run_id not in dubbing_runs:
             return {"status": "failed", "message": "人物分析已中断，可以重试。"}
         return result
 
@@ -630,9 +634,9 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
         if not rec and not speakers.available(settings):
             raise HTTPException(503, "说话人分析服务尚未就绪。")
         state = speaker_status(run_id)
+        require_faces = speakers.face_identity_available(settings)
         if state["status"] == "running" or (
-            state["status"] == "complete"
-            and (not rec or state.get("devices", {}).get("voice") == rec.file_model)
+            speakers.analysis_current(state, rec, require_faces=require_faces)
             and (not model_tone or state.get("model_tone", {}).get("status") == "complete")
         ):
             return state
@@ -645,7 +649,7 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
             try:
                 result_path = run / speakers.RESULT
                 result = read_json(result_path) if result_path.is_file() else {}
-                if not result or (rec and result.get("devices", {}).get("voice") != rec.file_model):
+                if not speakers.analysis_current(result, rec, require_faces=require_faces):
                     result = speakers.analyze(run, manifest, settings, rec)
                 if model_tone:
                     eng = get_engine()
@@ -789,6 +793,7 @@ def create_app(settings: Settings, *, results: Path | None = None, panel: str = 
             "qwenAsr": backend_name != "mock" and not uses_cloud_asr(settings) and qwen_asr_available(),
             "fileAsrModel": getattr(file_recognizer(), "file_model", None),
             "speakerAnalysis": backend_name != "mock" and bool(file_recognizer() or speakers.available(settings)),
+            "faceIdentity": speakers.face_identity_available(settings) and backend_name != "mock",
             "livetranslate": livetranslate_available(settings, backend_name),
             "visionHud": backend_name != "mock",
             "samples": samples,
